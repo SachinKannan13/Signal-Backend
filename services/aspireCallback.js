@@ -1,0 +1,97 @@
+// signal_backend/services/aspireCallback.js
+//
+// Delivers the Gen 2 recommendation to aspire_backend — the ONLY delivery
+// path (no pull/GET endpoint exists as a fallback, since signal_backend has
+// nowhere to persist the result for aspire to later pull from). Retries a
+// couple of times with a short backoff on non-2xx, then logs LOUDLY (not
+// just a per-request log line) so a systemic problem (wrong URL, expired
+// key, aspire endpoint down) is visible rather than silently dropping
+// recommendations.
+'use strict';
+
+const DEFAULT_RETRY_ATTEMPTS = 3;
+const DEFAULT_BACKOFF_MS = 500;
+
+/**
+ * @param {{ feedbackId: string, recommendation?: string, status: 'ready'|'failed' }} payload
+ * @param {{
+ *   callbackUrl: string,
+ *   apiKey: string,
+ *   logger: object,
+ *   fetchFn?: Function,
+ *   retryAttempts?: number,
+ *   backoffMs?: number,
+ *   delayFn?: Function,
+ * }} deps
+ * @returns {Promise<boolean>} true if the callback landed (2xx), false if all retries were exhausted
+ */
+async function deliverRecommendationCallback(payload, {
+  callbackUrl,
+  apiKey,
+  logger,
+  fetchFn = fetch,
+  retryAttempts = DEFAULT_RETRY_ATTEMPTS,
+  backoffMs = DEFAULT_BACKOFF_MS,
+  delayFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
+  if (!callbackUrl || !apiKey) {
+    logger.error(
+      'ASPIRE CALLBACK MISCONFIGURED — ASPIRE_CALLBACK_URL or SIGNAL_TO_ASPIRE_KEY is not set. ' +
+      'Every recommendation will be lost until this is fixed.',
+      new Error('missing callback config'),
+      { feedbackId: payload.feedbackId }
+    );
+    return false;
+  }
+
+  let lastError = null;
+  let lastStatus = null;
+
+  for (let attempt = 1; attempt <= retryAttempts; attempt += 1) {
+    try {
+      const response = await fetchFn(callbackUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (response.ok) {
+        if (attempt > 1) {
+          logger.info('Aspire callback landed after retry', { feedbackId: payload.feedbackId, attempt });
+        }
+        return true;
+      }
+
+      lastStatus = response.status;
+      logger.warn('Aspire callback returned non-2xx — will retry', {
+        feedbackId: payload.feedbackId, attempt, status: response.status,
+      });
+    } catch (error) {
+      lastError = error;
+      logger.warn('Aspire callback network error — will retry', {
+        feedbackId: payload.feedbackId, attempt, error: error.message,
+      });
+    }
+
+    if (attempt < retryAttempts) {
+      await delayFn(backoffMs * attempt);
+    }
+  }
+
+  // Exhausted all retries — this recommendation is permanently lost (no pull
+  // fallback exists). Log loudly, not just per-request, so a systemic
+  // problem gets noticed quickly.
+  logger.error(
+    `ASPIRE CALLBACK DELIVERY FAILED after ${retryAttempts} attempts — recommendation permanently lost for ` +
+    `feedbackId=${payload.feedbackId}. Last status: ${lastStatus ?? 'n/a'}. ` +
+    'If this is happening repeatedly, check ASPIRE_CALLBACK_URL / SIGNAL_TO_ASPIRE_KEY and aspire endpoint health.',
+    lastError ?? new Error(`non-2xx status ${lastStatus}`),
+    { feedbackId: payload.feedbackId, lastStatus }
+  );
+  return false;
+}
+
+module.exports = { deliverRecommendationCallback };

@@ -53,10 +53,26 @@ const config = require('../engine/config/AppConfig');
 function createSignalBackend() {
   const logger = (context) => new Logger(context);
 
-  const retryHandler = new RetryHandler({
+  // Gen 1 (AIEvaluationStage) sits on the SYNCHRONOUS request path aspire_backend
+  // waits on — the documented "~2-3s" response. Gen 2 (RecommendationGenerationStage)
+  // runs in the background via waitUntil() and has no caller waiting on it. They
+  // therefore get separate retry budgets: Gen 1's is intentionally tighter (fewer
+  // attempts, shorter backoff) so a flaky OpenRouter call can't stack multiple
+  // seconds of pure backoff onto a response aspire is blocking on; Gen 2 can afford
+  // to be more persistent since nothing times out waiting for it.
+  // Read directly from process.env (not AppConfig) — these are signal_backend-specific
+  // tuning knobs, same pattern as ASPIRE_TO_SIGNAL_KEY etc., so engine/config/AppConfig.js
+  // (vendored, kept in sync with the source backend) doesn't need to diverge.
+  const evaluationRetryHandler = new RetryHandler({
+    maxRetries: Number(process.env.SIGNAL_EVAL_MAX_RETRY_ATTEMPTS) || 2,
+    backoffMs: Number(process.env.SIGNAL_EVAL_RETRY_BACKOFF_MS) || 500,
+    logger: logger('RetryHandler:Evaluation'),
+  });
+
+  const recommendationRetryHandler = new RetryHandler({
     maxRetries: config.MAX_RETRY_ATTEMPTS,
     backoffMs: 1000,
-    logger: logger('RetryHandler'),
+    logger: logger('RetryHandler:Recommendation'),
   });
 
   const rateLimiter = new RateLimiter({ delayMs: config.RATE_LIMIT_DELAY_MS });
@@ -94,13 +110,14 @@ function createSignalBackend() {
   const repetitionStage = new RepetitionStage(repetitionAnalyzer, logger('RepetitionStage'));
 
   // GENERATION 1 — framework evaluation + feedback (single call, same as production).
-  const aiEvaluationStage = new AIEvaluationStage(aiProvider, retryHandler, rateLimiter, logger('AIEvaluationStage'));
+  // Uses evaluationRetryHandler — see the comment above on why Gen 1/Gen 2 don't share one.
+  const aiEvaluationStage = new AIEvaluationStage(aiProvider, evaluationRetryHandler, rateLimiter, logger('AIEvaluationStage'));
   const feedbackStage = new FeedbackStage(feedbackEngine, logger('FeedbackStage'));
   const scoringStage = new ScoringStage(uvsValidator, eqsCalculator, habitScorer, logger('ScoringStage'));
 
   // GENERATION 2 — recommendation, same as production.
   const recommendationGenerationStage = new RecommendationGenerationStage(
-    recommendationProvider, retryHandler, rateLimiter, logger('RecommendationGenerationStage')
+    recommendationProvider, recommendationRetryHandler, rateLimiter, logger('RecommendationGenerationStage')
   );
   const recommendationStage = new RecommendationStage(recommendationEngine, logger('RecommendationStage'));
 

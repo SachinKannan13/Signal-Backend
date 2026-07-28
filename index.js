@@ -14,13 +14,30 @@
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 
 const { createSignalBackend } = require('./factory/SignalBackendFactory');
 const { createSignalRouter, requireApiKey } = require('./routes/signal');
 const { createHealthRouter } = require('./routes/health');
+const { createRateLimiter } = require('./middleware/rateLimiter');
 const { SignalProcessor } = require('./services/SignalProcessor');
+
+// ASPIRE_TO_SIGNAL_KEY is the ONLY thing standing between the internet and
+// /api/signal (which triggers real OpenRouter spend and reads production
+// user/task data). Unlike the OPENROUTER_* vars, it isn't part of the shared
+// AppConfig (see comment below), so nothing else in the codebase enforces
+// its presence — a missing header compared against a missing env var
+// (undefined !== undefined → false) would otherwise let every request
+// through. Fail loudly and immediately instead, mirroring how AppConfig's
+// requireString() treats OPENROUTER_API_KEY.
+if (!process.env.ASPIRE_TO_SIGNAL_KEY || !process.env.ASPIRE_TO_SIGNAL_KEY.trim()) {
+  throw new Error(
+    'ASPIRE_TO_SIGNAL_KEY is not set — refusing to boot with an unauthenticated /api/signal endpoint. ' +
+    'Set it in .env (local) or the Vercel dashboard (production).'
+  );
+}
 
 const {
   pipeline, aiProvider, recommendationProvider, mysqlPool,
@@ -51,12 +68,38 @@ app.use(cors({
 }));
 app.use(express.json());
 
-app.use('/health', createHealthRouter({ aiProvider, recommendationProvider }));
+// Correlation id — generated before auth/lookups run so even a 401/400/404
+// (which never reach SignalProcessor's locally-generated feedbackId) can be
+// traced end-to-end in the logs. Echoed back on the response so aspire_backend
+// can log the same id on its side.
+app.use((req, res, next) => {
+  req.correlationId = req.headers['x-correlation-id'] || crypto.randomUUID();
+  res.setHeader('x-correlation-id', req.correlationId);
+  next();
+});
+
+app.use('/health', createHealthRouter({ aiProvider, recommendationProvider, mysqlPool }));
+
+// Coarse, best-effort request quota in front of /api/signal — protects
+// against a leaked/misused ASPIRE_TO_SIGNAL_KEY driving unbounded OpenRouter
+// spend. In-memory per-instance only (Vercel can run many concurrent
+// instances, each with its own counter) — a real backstop needs a shared
+// store, but this bounds the damage from a single hot instance today.
+const signalRateLimiter = createRateLimiter({
+  windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000,
+  max: Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 120,
+  logger: logger,
+});
 
 // Auth — /api/signal is a networked call between two production services
 // now, not an open local-dev endpoint. requireApiKey checks x-api-key
-// against ASPIRE_TO_SIGNAL_KEY.
-app.use('/api/signal', requireApiKey, createSignalRouter({ signalProcessor, logger }));
+// against ASPIRE_TO_SIGNAL_KEY (constant-time compare).
+app.use(
+  '/api/signal',
+  signalRateLimiter,
+  requireApiKey(logger),
+  createSignalRouter({ signalProcessor, logger })
+);
 
 app.use((error, req, res, next) => { // eslint-disable-line no-unused-vars
   logger.error(`Unexpected error on ${req.method} ${req.url}`, error, { method: req.method, url: req.url });

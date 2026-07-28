@@ -62,10 +62,12 @@ class FeedbackRepository {
       return { updateCount: 1, previous: null };
     }
 
-    const conditions = ['userId = ?', 'taskId = ?'];
+    // Conditions are prefixed with the `f` alias so the same WHERE clause
+    // works for both the plain COUNT and the joined latest-row query below.
+    const conditions = ['f.userId = ?', 'f.taskId = ?'];
     const params = [userId, taskId];
     if (programId !== null && programId !== undefined) {
-      conditions.push('programId = ?');
+      conditions.push('f.programId = ?');
       params.push(programId);
     }
     const whereClause = conditions.join(' AND ');
@@ -75,14 +77,24 @@ class FeedbackRepository {
     try {
       [countRows, latestRows] = await Promise.all([
         this.#pool.execute(
-          `SELECT COUNT(*) AS priorCount FROM taskUpdateFeedbacks WHERE ${whereClause}`,
+          `SELECT COUNT(*) AS priorCount FROM taskUpdateFeedbacks f WHERE ${whereClause}`,
           params
         ),
+        // taskUpdateFeedbacks only stores `feedback`; the previous update's
+        // text lives in TaskUploadModels.text (via taskUploadId) and the
+        // task's name/description live in tasks (via taskId). LEFT JOINs so a
+        // feedback row with a missing upload/task still returns (nulls, which
+        // the pipeline treats as empty via `?? ''`).
         this.#pool.execute(
-          `SELECT taskName, taskDescription, textUpdate, feedback
-           FROM taskUpdateFeedbacks
+          `SELECT t.taskName        AS taskName,
+                  t.taskDescription AS taskDescription,
+                  tu.text           AS textUpdate,
+                  f.feedback        AS feedback
+           FROM taskUpdateFeedbacks f
+           LEFT JOIN tasks t ON t.id = f.taskId
+           LEFT JOIN TaskUploadModels tu ON tu.id = f.taskUploadId
            WHERE ${whereClause}
-           ORDER BY updateCount DESC, createdAt DESC
+           ORDER BY f.updateCount DESC, f.createdAt DESC
            LIMIT 1`,
           params
         ),

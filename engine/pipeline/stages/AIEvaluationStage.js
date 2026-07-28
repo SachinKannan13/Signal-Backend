@@ -94,8 +94,13 @@ class AIEvaluationStage extends BaseStage {
       );
 
     } finally {
-      // Always wait — respect rate limits even on failure
-      await this.#rateLimiter.wait();
+      // Skipped on the interactive path (context.skipRateLimit) — this sleep
+      // exists to pace back-to-back calls in the batch loop, and is pure
+      // added latency on a single-call synchronous request. See
+      // AIProcessingPipeline#processInteractiveFeedback for why this is safe.
+      if (!context.skipRateLimit) {
+        await this.#rateLimiter.wait();
+      }
     }
 
     return context;

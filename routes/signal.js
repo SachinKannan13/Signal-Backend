@@ -4,21 +4,49 @@
 // participant update.
 'use strict';
 
+const crypto = require('crypto');
 const express = require('express');
 const { waitUntil } = require('@vercel/functions');
 const { ValidationError } = require('../engine/errors');
 const { NotFoundError } = require('../services/SignalProcessor');
 
 /**
+ * Constant-time string comparison — a plain `!==` on a shared secret leaks
+ * timing information proportional to the matching prefix length. Both
+ * ASPIRE_TO_SIGNAL_KEY (this side) and the header value are attacker-timeable
+ * over the network, so compare via crypto.timingSafeEqual instead. Buffers of
+ * different lengths are rejected up front (timingSafeEqual throws on a length
+ * mismatch rather than returning false).
+ */
+function safeCompare(a, b) {
+  const bufA = Buffer.from(String(a));
+  const bufB = Buffer.from(String(b));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
  * requireApiKey — shared-secret auth for the inbound call from aspire_backend.
  * `/api/signal` is a networked call between two production services now, not
- * an open local-dev endpoint.
+ * an open local-dev endpoint. index.js already refuses to boot if
+ * ASPIRE_TO_SIGNAL_KEY is unset, so `expected` here is guaranteed non-empty.
+ *
+ * @param {object} logger - injected so unauthorized attempts are traceable
+ *   via the request's correlation id.
  */
-function requireApiKey(req, res, next) {
-  if (req.headers['x-api-key'] !== process.env.ASPIRE_TO_SIGNAL_KEY) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-  next();
+function requireApiKey(logger) {
+  return function requireApiKeyMiddleware(req, res, next) {
+    const provided = req.headers['x-api-key'];
+    const expected = process.env.ASPIRE_TO_SIGNAL_KEY;
+
+    if (typeof provided !== 'string' || !safeCompare(provided, expected)) {
+      logger.warn('Rejected /api/signal request — missing or invalid x-api-key', {
+        correlationId: req.correlationId,
+      });
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    next();
+  };
 }
 
 /**
@@ -38,12 +66,14 @@ function requireApiKey(req, res, next) {
 function createSignalRouter({ signalProcessor, logger }) {
   const router = express.Router();
 
-  router.post('/', express.json(), async (req, res) => {
+  router.post('/', async (req, res) => {
     const { userId, taskId, textUpdate, programId } = req.body ?? {};
+    const { correlationId } = req;
 
     if (userId === undefined || userId === null
       || taskId === undefined || taskId === null
       || typeof textUpdate !== 'string') {
+      logger.warn('Rejected /api/signal request — missing required field', { correlationId, userId, taskId });
       return res.status(400).json({ error: 'userId, taskId, and textUpdate are required' });
     }
 
@@ -57,7 +87,7 @@ function createSignalRouter({ signalProcessor, logger }) {
       if (error instanceof ValidationError) {
         return res.status(400).json({ error: error.message });
       }
-      logger.error('Unexpected error processing signal', error, { userId, taskId });
+      logger.error('Unexpected error processing signal', error, { correlationId, userId, taskId });
       return res.status(500).json({ error: 'Internal server error' });
     }
 
@@ -86,7 +116,7 @@ function createSignalRouter({ signalProcessor, logger }) {
     // SignalProcessor#runBackgroundRecommendation).
     waitUntil(
       signalProcessor.runBackgroundRecommendation(outcome).catch((error) => {
-        logger.error('runBackgroundRecommendation rejected unexpectedly', error, { feedbackId });
+        logger.error('runBackgroundRecommendation rejected unexpectedly', error, { correlationId, feedbackId });
       })
     );
   });

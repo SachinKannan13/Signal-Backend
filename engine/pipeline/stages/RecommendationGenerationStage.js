@@ -92,8 +92,12 @@ class RecommendationGenerationStage extends BaseStage {
       );
 
     } finally {
-      // Always wait — respect rate limits even on failure
-      await this.#rateLimiter.wait();
+      // Skipped on the interactive path (context.skipRateLimit) — see the
+      // matching comment in AIEvaluationStage.js. Batch contexts are
+      // unaffected.
+      if (!context.skipRateLimit) {
+        await this.#rateLimiter.wait();
+      }
     }
 
     return context;

@@ -135,6 +135,15 @@ class AIProcessingPipeline {
    */
   async processInteractiveFeedback(habitUpdate, { previous = null } = {}) {
     const context = {
+      // RateLimiter.wait() exists to pace back-to-back calls inside a single
+      // process's batch loop (processBatch/processRow) — it's a fixed sleep,
+      // not a real cross-request limiter (see RateLimiter.js), so it does
+      // nothing to protect against concurrent interactive requests anyway.
+      // On the interactive path there's exactly one AI call per request, on
+      // aspire_backend's synchronous request path, so the sleep is pure
+      // added latency for no benefit. Skipped here; batch contexts (built in
+      // processRow(), no skipRateLimit set) are completely unaffected.
+      skipRateLimit: true,
       history: this.createHistory(),
       shortCircuit: false,
       result: null,

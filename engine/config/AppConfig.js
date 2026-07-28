@@ -186,6 +186,31 @@ class AppConfig {
      */
     this.OPENROUTER_DISABLE_REASONING = optionalBoolean('OPENROUTER_DISABLE_REASONING', true);
 
+    /**
+     * OpenRouter provider-routing sort strategy: 'throughput' | 'price' | 'latency'.
+     * Default 'throughput' — Gen 1 (evaluation) sits on aspire_backend's synchronous
+     * request path, so a fast/consistent host matters more than lowest cost. Without
+     * this, OpenRouter's default routing can land on a slow host (observed: AkashML
+     * serving deepseek-v4-flash at ~7-45 tok/s, ~2-9s generation time for a <100
+     * token reply — see DIAGNOSIS.md).
+     * @type {string}
+     */
+    this.OPENROUTER_PROVIDER_SORT = optionalString('OPENROUTER_PROVIDER_SORT', 'throughput');
+
+    /**
+     * When true, restricts routing to full-precision (fp16/bf16) hosts only, so
+     * chasing throughput can never silently trade away output quality for a
+     * quantized host. Defaults to FALSE: quantization labels on OpenRouter are
+     * self-reported per-provider and inconsistently declared — for a narrowly
+     * served model this filter can eliminate every available endpoint and
+     * OpenRouter returns 404 "No endpoints found" (observed in testing against
+     * deepseek-v4-flash). Only enable this for models you've confirmed have
+     * multiple hosts that actually declare a precision label on
+     * openrouter.ai/<model>/providers.
+     * @type {boolean}
+     */
+    this.OPENROUTER_REQUIRE_FULL_PRECISION = optionalBoolean('OPENROUTER_REQUIRE_FULL_PRECISION', false);
+
     // ── Server ────────────────────────────────────────────────────────────────
 
     /**

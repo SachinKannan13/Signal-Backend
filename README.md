@@ -40,6 +40,17 @@ cp .env.example .env   # fill in OpenRouter key, read-only MySQL creds,
 npm run dev             # http://localhost:4002
 ```
 
+For full local end-to-end testing of the background recommendation callback,
+start the included mock receiver in a second terminal:
+
+```bash
+npm run mock:callback
+```
+
+With the default local `.env`, it listens on
+`http://localhost:2575/internal/ai-feedback/recommendation-callback` and logs
+every callback body it receives.
+
 `rm -rf node_modules && npm install && npm run dev` from inside
 `signal_backend/` alone should boot cleanly — nothing here requires a
 sibling `backend/`, `frontend/`, or `test_backend/` folder.
@@ -86,6 +97,8 @@ The recommendation is never returned by this endpoint — it's delivered
 later via `POST {ASPIRE_CALLBACK_URL}` with `x-api-key: SIGNAL_TO_ASPIRE_KEY`:
 `{ feedbackId, recommendation, status: 'ready' }` or `{ feedbackId, status: 'failed' }`.
 
+See [CALLBACK_INTEGRATION.md](/D:/aspire-habit-evaluator/signal_backend/CALLBACK_INTEGRATION.md) for the local mock-server workflow and the production callback contract the integrating application must implement.
+
 ### `GET /health`
 
 ```json
@@ -119,6 +132,7 @@ signal_backend/
   services/
     SignalProcessor.js              — the one new orchestration/business-logic file
     aspireCallback.js               — Gen 2 delivery (retry/backoff/logging)
+  scripts/mock-callback-server.js   — local mock receiver for the Gen 2 callback
   routes/signal.js, health.js
   data/
     user_memory.json                — created at runtime, gitignored (the only local file written)

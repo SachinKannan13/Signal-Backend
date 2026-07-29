@@ -16,6 +16,7 @@
 // no local "pending" row to track that, the callback attempt itself is the
 // only state.
 const { HabitUpdate } = require('../engine/domain/entities/HabitUpdate');
+const { Stopwatch } = require('../engine/infrastructure/Stopwatch');
 const { deliverRecommendationCallback } = require('./aspireCallback');
 
 /** Thrown when a signal references a userId/taskId that doesn't exist. */
@@ -69,23 +70,37 @@ class SignalProcessor {
    * @throws {ValidationError} when the resolved HabitUpdate fails validation
    */
   async processSignal({ userId, taskId, textUpdate, programId = null }) {
-    const branchA = (async () => {
-      const user = await this.#userTaskLookupRepository.getUserById(userId);
-      if (!user) throw new NotFoundError('user not found');
+    const sw = new Stopwatch();
 
-      const company = await this.#userTaskLookupRepository.getCompanyName(user.customerId);
-      return { user, companyName: company?.companyName ?? null };
+    // Branch A used to be two SEQUENTIAL cross-region queries (user, then
+    // company via user.customerId) — since A/B/C run concurrently with each
+    // other, that made Branch A the critical path of the whole DB phase.
+    // getUserWithCompany() is one LEFT JOIN query instead; see
+    // UserTaskLookupRepository#getUserWithCompany. Falls back to 'Aspire'
+    // for companyName exactly as before when customerId/company is absent.
+    const branchA = (async () => {
+      const userWithCompany = await this.#userTaskLookupRepository.getUserWithCompany(userId);
+      if (!userWithCompany) throw new NotFoundError('user not found');
+      const { companyName, ...user } = userWithCompany;
+      sw.mark('branchA');
+      return { user, companyName: companyName ?? null };
     })();
 
     const branchB = (async () => {
       const task = await this.#userTaskLookupRepository.getTaskById(taskId);
       if (!task) throw new NotFoundError('task not found');
+      sw.mark('branchB');
       return task;
     })();
 
-    const branchC = this.#feedbackRepository.getHistoryForUserTask(userId, taskId, { programId });
+    const branchC = (async () => {
+      const result = await this.#feedbackRepository.getHistoryForUserTask(userId, taskId, { programId });
+      sw.mark('branchC');
+      return result;
+    })();
 
     const [{ user, companyName }, task, { updateCount, previous }] = await Promise.all([branchA, branchB, branchC]);
+    sw.mark('dbPhase');
 
     const habitUpdate = new HabitUpdate({
       name: user.name,
@@ -101,13 +116,22 @@ class SignalProcessor {
 
     // GEN 1 — blocking, this is what the caller waits for.
     const gen1 = await this.#pipeline.processInteractiveFeedback(habitUpdate, { previous });
+    sw.mark('gen1Pipeline');
 
     // A feedbackId for THIS response is generated here purely so aspire can
     // correlate the eventual Gen 2 callback with the Gen 1 response that
     // triggered it — signal_backend does not persist anything keyed by it.
     const feedbackId = `${userId}:${taskId}:${updateCount}:${Date.now()}`;
 
-    return { feedbackId, userId, taskId, programId, updateCount, gen1, habitUpdate, createdAt };
+    return {
+      feedbackId, userId, taskId, programId, updateCount, gen1, habitUpdate, createdAt,
+      // branchA/B/C run concurrently — their true individual durations are in
+      // `branches` (elapsed-since-start each). `phases` gives the sequential
+      // view (dbPhase = slowest of A/B/C, gen1Pipeline = the AI call + scoring,
+      // total = whole processSignal call) which is what a Server-Timing header
+      // or a "where did the 6s go" log line actually wants.
+      timings: { branches: sw.toAbsolute(), phases: sw.toJSON() },
+    };
   }
 
   /**

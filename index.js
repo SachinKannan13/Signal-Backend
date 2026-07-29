@@ -62,6 +62,16 @@ const signalProcessor = new SignalProcessor({
 
 const app = express();
 
+// Cold-start tracking. On Vercel, a fresh function invocation (no warm
+// instance available) pays real extra latency before your own code even
+// runs — without this flag, a slow cold-start request and a slow model
+// call are indistinguishable in the logs, and P95 becomes unreadable.
+// Flipped to false by routes/signal.js after the first successful response
+// on this instance; stays true for every request until then.
+const BOOT_AT = Date.now();
+app.locals.coldStart = true;
+app.locals.bootAt = BOOT_AT;
+
 app.use(cors({
   origin: true,
   methods: ['GET', 'POST', 'OPTIONS'],

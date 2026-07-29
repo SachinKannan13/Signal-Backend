@@ -5,6 +5,8 @@
 const { IEvaluator }       = require('../interfaces/IEvaluator');
 const { AIProviderError }  = require('../errors');
 const { callOpenRouter, extractJson } = require('./shared/openRouterHttp');
+const { buildEvaluationUserPrompt, normalizeEvaluationResponse } = require('./shared/evaluationPrompt');
+const { EVALUATION_RESPONSE_FORMAT } = require('./shared/evaluationSchema');
 
 /**
  * OpenRouterProvider — Call 1 of the pipeline: framework evaluation + feedback.
@@ -195,8 +197,10 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
    * @param {AppConfig} config - Injected config singleton
    * @param {object}   [deps]  - Optional injected dependencies for testing
    * @param {Function} [deps.fetchFn] - fetch override (defaults to global fetch)
+   * @param {object}   [deps.logger]  - optional; forwarded to callOpenRouter
+   *   for the per-call requestMs/servedBy/cachedTokens debug line.
    */
-  constructor(config, { fetchFn = fetch } = {}) {
+  constructor(config, { fetchFn = fetch, logger = null } = {}) {
     super();
     this.#apiKey      = config.OPENROUTER_API_KEY;
     this.#model       = config.OPENROUTER_MODEL_EVALUATION ?? config.OPENROUTER_MODEL;
@@ -204,17 +208,26 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
     this.#appName     = config.OPENROUTER_APP_NAME;
     this.#maxTokens        = config.OPENROUTER_MAX_TOKENS_EVALUATION ?? 1400;
     this.#disableReasoning = config.OPENROUTER_DISABLE_REASONING ?? true;
+    this.#useStructuredOutput = Boolean(config.EVALUATION_USE_STRUCTURED_OUTPUT);
     // Gen 1 sits on aspire_backend's synchronous request path — prefer the
     // fastest host for this model over the cheapest. See AppConfig.js /
-    // DIAGNOSIS.md: default routing was observed landing on a ~7-45 tok/s
+    // LATENCY_FIX_CHANGES.md: default routing was observed landing on a ~7-45 tok/s
     // host (AkashML) for calls that should take well under a second.
     this.#provider = {
       sort: config.OPENROUTER_PROVIDER_SORT || 'throughput',
+      ...(config.OPENROUTER_PROVIDER_ORDER?.length
+        ? { order: config.OPENROUTER_PROVIDER_ORDER }
+        : {}),
+      ...(config.OPENROUTER_PROVIDER_ONLY?.length
+        ? { only: config.OPENROUTER_PROVIDER_ONLY }
+        : {}),
+      allow_fallbacks: config.OPENROUTER_PROVIDER_ALLOW_FALLBACKS ?? true,
       ...(config.OPENROUTER_REQUIRE_FULL_PRECISION
         ? { quantizations: ['fp16', 'bf16'] }
         : {}),
     };
     this.#fetchFn     = fetchFn;
+    this.#logger      = logger;
   }
 
   #apiKey;
@@ -224,7 +237,9 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
   #maxTokens;
   #disableReasoning;
   #provider;
+  #useStructuredOutput;
   #fetchFn;
+  #logger;
 
   // ── IIdentifiable ───────────────────────────────────────────────────────────
 
@@ -247,11 +262,11 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
     previousUpdate = '', previousFeedback = '',
     previousTaskName = '', previousTaskDescription = '',
   } = {}) {
-    const userPrompt = this.#buildUserPrompt(habitUpdate, {
+    const userPrompt = buildEvaluationUserPrompt(habitUpdate, {
       previousUpdate, previousFeedback, previousTaskName, previousTaskDescription,
     });
 
-    const { content, tokenUsage } = await callOpenRouter({
+    const { content, tokenUsage, requestMs, servedBy, cachedTokens, promptTokens } = await callOpenRouter({
       apiKey:      this.#apiKey,
       httpReferer: this.#httpReferer,
       appName:     this.#appName,
@@ -264,11 +279,15 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
       temperature:      0.1,
       disableReasoning: this.#disableReasoning,
       provider:         this.#provider,
+      responseFormat:   this.#useStructuredOutput ? EVALUATION_RESPONSE_FORMAT : null,
       fetchFn:          this.#fetchFn,
+      logger:           this.#logger,
     });
 
     const parsed = extractJson(content);
-    return this.#normalizeResponse(parsed, tokenUsage);
+    return normalizeEvaluationResponse(parsed, tokenUsage, {
+      requestMs, servedBy, cachedTokens, promptTokens,
+    });
   }
 
   // ── IHealthCheckable ────────────────────────────────────────────────────────
@@ -290,74 +309,11 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
     }
   }
 
-  // ── Private helpers ─────────────────────────────────────────────────────────
-
-  #buildUserPrompt(habitUpdate, {
-    previousUpdate = '', previousFeedback = '',
-    previousTaskName = '', previousTaskDescription = '',
-  } = {}) {
-    const payload = habitUpdate.toPromptPayload();
-    const lines = [
-      `PARTICIPANT NAME: ${payload.name}`,
-      `PROGRAM: ${payload.programName}`,
-      `TASK NAME: ${payload.taskName}`,
-      `TASK DESCRIPTION: ${payload.taskDescription}`,
-      `HABIT UPDATE SUBMITTED:`,
-      `---`,
-      payload.textUpdate || '(no update submitted)',
-      `---`,
-    ];
-
-    if (previousUpdate || previousFeedback || previousTaskName) {
-      lines.push(
-        `PREVIOUS CONTEXT`,
-        `PREVIOUS TASK: ${previousTaskName || '(same task)'}`,
-        `PREVIOUS TASK DESCRIPTION: ${previousTaskDescription || '(none)'}`,
-        `PREVIOUS RESPONSE (same participant, prior task):`,
-        `---`,
-        previousUpdate || '(none)',
-        `---`,
-        `PREVIOUS FEEDBACK GIVEN:`,
-        `---`,
-        previousFeedback || '(none)',
-        `---`,
-      );
-    }
-
-    lines.push(
-      `Evaluate this habit update using the two-layer framework, judge the reflection field, and write the feedback note. Return JSON only.`
-    );
-    return lines.join('\n');
-  }
-
-  static #normalizeReflection(value) {
-    const v = String(value ?? '').trim().toLowerCase();
-    return ['yes', 'partial', 'no', 'na'].includes(v) ? v : 'na';
-  }
-
-  #normalizeResponse(payload, tokenUsage = 0) {
-    // UVS is 0–100 (four pillars × 25)
-    const uvs = Math.max(0, Math.min(100, Number(payload.uvs) || 0));
-    const toBinary = (val) => (Number(val) === 1 ? 1 : 0);
-    const toPillar = (val) => Math.max(0, Math.min(25, Number(val) || 0));
-
-    return {
-      uvs,
-      // Sub-scores (stored for calibration/debugging AND consumed by the
-      // recommendation call to target the weakest pillar)
-      relevance:      toPillar(payload.relevance),
-      specificity:    toPillar(payload.specificity),
-      authenticity:   toPillar(payload.authenticity),
-      structure:      toPillar(payload.structure),
-      // EQS flags
-      action:         toBinary(payload.action),
-      process:        toBinary(payload.process),
-      outcome:        toBinary(payload.outcome),
-      reflectedPreviousFeedback: OpenRouterProvider.#normalizeReflection(payload.reflectedPreviousFeedback),
-      feedback:       String(payload.feedback || '').trim(),
-      tokenUsage:     Number(tokenUsage) || 0,
-    };
-  }
+  // ── Prompt-building and response-normalizing now live in
+  // shared/evaluationPrompt.js (buildEvaluationUserPrompt,
+  // normalizeEvaluationResponse) — shared with any other IEvaluator
+  // implementation (e.g. GroqProvider) so they can never drift apart on
+  // what the prompt says or how a response is parsed. See that file's header.
 }
 
 module.exports = { OpenRouterProvider };

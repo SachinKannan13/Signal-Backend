@@ -47,6 +47,30 @@ class UserTaskLookupRepository {
   }
 
   /**
+   * Branch A, collapsed into one round-trip. Same data as getUserById() +
+   * getCompanyName() combined via LEFT JOIN — a null/missing customerId or
+   * a customer row that doesn't exist both resolve to companyName: null,
+   * exactly matching the previous two-query behavior (SignalProcessor falls
+   * back to 'Aspire' either way). Kept alongside the original two methods
+   * rather than replacing them — getUserById/getCompanyName are still used
+   * elsewhere and by existing tests.
+   *
+   * @param {number} userId
+   * @returns {Promise<{ id, name, customerId, companyName: string|null } | null>}
+   */
+  async getUserWithCompany(userId) {
+    const rows = await this.#pool.execute(
+      `SELECT u.id, u.name, u.customerId, c.name AS companyName
+         FROM users u
+         LEFT JOIN customers c ON c.id = u.customerId
+        WHERE u.id = ?
+        LIMIT 1`,
+      [userId]
+    );
+    return rows?.[0] ?? null;
+  }
+
+  /**
    * @param {number} customerId
    * @returns {Promise<{ companyName } | null>}
    */

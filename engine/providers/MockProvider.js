@@ -66,7 +66,7 @@ class MockProvider extends IEvaluator {
     process:        1,
     outcome:        1,
     reflectedPreviousFeedback: 'na',
-    feedback:       'Great effort — keep building consistency. Next time, try adding what changed as a result.',
+    feedback:       'Solid effort with clear detail on what was done and a real outcome described.',
     tokenUsage:     42,
   });
 

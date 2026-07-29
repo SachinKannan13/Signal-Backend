@@ -78,6 +78,23 @@ function optionalBoolean(key, defaultValue) {
   return ['true', '1', 'yes', 'on'].includes(raw.trim().toLowerCase());
 }
 
+/**
+ * Reads an optional comma-separated list env var, returning a default if absent.
+ * Empty items are trimmed out.
+ *
+ * @param {string} key
+ * @param {string[]} defaultValue
+ * @returns {string[]}
+ */
+function optionalCsv(key, defaultValue) {
+  const raw = process.env[key];
+  if (raw === undefined || raw.trim() === '') return defaultValue;
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // AppConfig class
 // ─────────────────────────────────────────────────────────────────────────────
@@ -165,12 +182,15 @@ class AppConfig {
     this.OPENROUTER_APP_NAME = requireString('OPENROUTER_APP_NAME');
 
     /**
-     * Completion token budget for the evaluation+feedback call.
-     * Must be generous: reasoning-capable models may still emit thinking
-     * tokens that count against this budget.
+     * Completion token budget for the evaluation+feedback call. Observed real
+     * completions run 36-105 tokens (see LATENCY_PLAN.md's measured-prompt
+     * analysis) — 300 gives ~3x headroom while bounding the pathological-tail
+     * case of a runaway generation. Was 1400 from the reasoning-model era,
+     * before OPENROUTER_DISABLE_REASONING existed; kept generous enough that
+     * re-enabling reasoning on a future model swap wouldn't silently truncate.
      * @type {number}
      */
-    this.OPENROUTER_MAX_TOKENS_EVALUATION = optionalNumber('OPENROUTER_MAX_TOKENS_EVALUATION', 1400);
+    this.OPENROUTER_MAX_TOKENS_EVALUATION = optionalNumber('OPENROUTER_MAX_TOKENS_EVALUATION', 300);
 
     /**
      * Completion token budget for the recommendation call.
@@ -188,14 +208,37 @@ class AppConfig {
 
     /**
      * OpenRouter provider-routing sort strategy: 'throughput' | 'price' | 'latency'.
-     * Default 'throughput' — Gen 1 (evaluation) sits on aspire_backend's synchronous
-     * request path, so a fast/consistent host matters more than lowest cost. Without
-     * this, OpenRouter's default routing can land on a slow host (observed: AkashML
-     * serving deepseek-v4-flash at ~7-45 tok/s, ~2-9s generation time for a <100
-     * token reply — see DIAGNOSIS.md).
+     * Default 'latency': measured Gen 1 prompts run ~1,900-2,100 tokens in vs
+     * ~40-105 tokens out — this is a PREFILL-bound task (~85-90% of every
+     * request is the static system prompt), so time-to-first-token is what
+     * matters, not tokens/sec generation speed. 'throughput' was the initial
+     * fix (see LATENCY_FIX_CHANGES.md) and is still far better than OpenRouter's
+     * un-pinned default, but optimizes the wrong half of this specific request
+     * shape — see LATENCY_PLAN.md.
      * @type {string}
      */
-    this.OPENROUTER_PROVIDER_SORT = optionalString('OPENROUTER_PROVIDER_SORT', 'throughput');
+    this.OPENROUTER_PROVIDER_SORT = optionalString('OPENROUTER_PROVIDER_SORT', 'latency');
+
+    /**
+     * Optional ordered list of OpenRouter provider slugs to prioritize for Gen 1/Gen 2.
+     * Example: "groq" or "groq,deepinfra/turbo". Empty = let OpenRouter decide.
+     * @type {string[]}
+     */
+    this.OPENROUTER_PROVIDER_ORDER = optionalCsv('OPENROUTER_PROVIDER_ORDER', []);
+
+    /**
+     * Optional allow-list of OpenRouter provider slugs. Use this only when you
+     * want to hard-restrict routing to a known subset such as "groq".
+     * @type {string[]}
+     */
+    this.OPENROUTER_PROVIDER_ONLY = optionalCsv('OPENROUTER_PROVIDER_ONLY', []);
+
+    /**
+     * Whether OpenRouter may fall back beyond OPENROUTER_PROVIDER_ORDER /
+     * OPENROUTER_PROVIDER_ONLY when the preferred endpoint is unavailable.
+     * @type {boolean}
+     */
+    this.OPENROUTER_PROVIDER_ALLOW_FALLBACKS = optionalBoolean('OPENROUTER_PROVIDER_ALLOW_FALLBACKS', true);
 
     /**
      * When true, restricts routing to full-precision (fp16/bf16) hosts only, so
@@ -210,6 +253,74 @@ class AppConfig {
      * @type {boolean}
      */
     this.OPENROUTER_REQUIRE_FULL_PRECISION = optionalBoolean('OPENROUTER_REQUIRE_FULL_PRECISION', false);
+
+    // ── Evaluation provider selection (Stage 2 — see LATENCY_PLAN.md) ───────────
+    //
+    // OpenRouter remains the default: this section adds a direct fast-provider
+    // option WITHOUT changing default behavior for anyone who hasn't opted in.
+    // Nothing below is read unless EVALUATION_PROVIDER is explicitly set to
+    // something other than 'openrouter'.
+
+    /**
+     * Which IEvaluator implementation the factory wires up for Gen 1
+     * (evaluation). 'openrouter' (default, current production behavior) |
+     * 'groq' (direct, OpenAI-compatible, no aggregator hop) | 'mock' (test double,
+     * matches MockProvider's existing usage in tests — factory support for
+     * completeness, not required to get MockProvider in tests, which construct
+     * it directly).
+     * @type {string}
+     */
+    this.EVALUATION_PROVIDER = optionalString('EVALUATION_PROVIDER', 'openrouter');
+
+    /**
+     * When true and EVALUATION_PROVIDER !== 'openrouter', wraps the chosen
+     * evaluator in FallbackEvaluator so a primary-provider outage falls back
+     * to OpenRouter rather than failing the request outright. Requires
+     * OPENROUTER_API_KEY to still be set (it already is — required above).
+     * @type {boolean}
+     */
+    this.EVALUATION_FALLBACK_ENABLED = optionalBoolean('EVALUATION_FALLBACK_ENABLED', true);
+
+    /**
+     * Groq API key. Only required if EVALUATION_PROVIDER=groq — enforced in
+     * factory/SignalBackendFactory.js's buildEvaluator(), not here, so
+     * OpenRouter-only deployments never need this var set at all.
+     * @type {string}
+     */
+    this.GROQ_API_KEY = optionalString('GROQ_API_KEY', '');
+
+    /**
+     * Groq model for the evaluation call. Pick a non-reasoning model — see
+     * LATENCY_PLAN.md's caution about reasoning models carrying a latency tax
+     * even when "disabled". Benchmark with scripts/benchmark-provider-routing.js
+     * before committing to one; this default is a reasonable starting point,
+     * not a verified-fastest choice.
+     * @type {string}
+     */
+    this.GROQ_MODEL_EVALUATION = optionalString('GROQ_MODEL_EVALUATION', 'llama-3.3-70b-versatile');
+
+    /**
+     * Groq's OpenAI-compatible chat completions endpoint. Overridable for
+     * testing against a local stub or a future Groq API version.
+     * @type {string}
+     */
+    this.GROQ_BASE_URL = optionalString('GROQ_BASE_URL', 'https://api.groq.com/openai/v1/chat/completions');
+
+    /**
+     * Groq completion token budget — same reasoning as OPENROUTER_MAX_TOKENS_EVALUATION.
+     * @type {number}
+     */
+    this.GROQ_MAX_TOKENS_EVALUATION = optionalNumber('GROQ_MAX_TOKENS_EVALUATION', 300);
+
+    /**
+     * Send OpenAI-style `response_format` structured/constrained JSON output
+     * (Stage 3 — see LATENCY_PLAN.md) instead of free-form JSON-in-text.
+     * Off by default: verify quality via scripts/eval-quality.js before
+     * enabling, and confirm the chosen model/provider actually supports
+     * `json_schema` mode (not all do).
+     * @type {boolean}
+     */
+    this.EVALUATION_USE_STRUCTURED_OUTPUT = optionalBoolean('EVALUATION_USE_STRUCTURED_OUTPUT', false);
 
     // ── Server ────────────────────────────────────────────────────────────────
 

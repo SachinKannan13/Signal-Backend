@@ -91,7 +91,34 @@ function createSignalRouter({ signalProcessor, logger }) {
       return res.status(500).json({ error: 'Internal server error' });
     }
 
-    const { feedbackId, updateCount, gen1 } = outcome;
+    const { feedbackId, updateCount, gen1, timings } = outcome;
+
+    if (timings) {
+      // Server-Timing is parsed natively by browsers/most APM tools — the
+      // right format for "which segment of this request took the time"
+      // without pulling in a tracing dependency. phases = sequential view
+      // (dbPhase, gen1Pipeline, total); branches = true concurrent duration
+      // of each of A/B/C, which phases' deltas can't represent correctly.
+      res.setHeader('Server-Timing',
+        Object.entries(timings.phases).map(([name, dur]) => `${name};dur=${dur}`).join(', ')
+      );
+      logger.info('Gen 1 timing', {
+        correlationId,
+        coldStart: req.app.locals.coldStart,
+        msSinceBoot: Date.now() - (req.app.locals.bootAt ?? Date.now()),
+        branches: timings.branches,
+        phases: timings.phases,
+        evaluator: {
+          requestMs: gen1.rawEvaluation?.requestMs ?? null,
+          servedBy: gen1.rawEvaluation?.servedBy ?? null,
+          cachedTokens: gen1.rawEvaluation?.cachedTokens ?? 0,
+          promptTokens: gen1.rawEvaluation?.promptTokens ?? null,
+        },
+      });
+      // First request on a warm instance has reported timing — flip so the
+      // NEXT request (still on this same warm instance) isn't mislabeled.
+      req.app.locals.coldStart = false;
+    }
 
     res.status(201).json({
       feedbackId,

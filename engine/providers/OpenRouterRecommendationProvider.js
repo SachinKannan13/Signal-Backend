@@ -150,13 +150,16 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
   #disableReasoning;
   #provider;
   #fetchFn;
+  #logger;
 
   /**
    * @param {AppConfig} config - Injected config singleton
    * @param {object}   [deps]  - Optional injected dependencies for testing
    * @param {Function} [deps.fetchFn] - fetch override (defaults to global fetch)
+   * @param {object}   [deps.logger]  - optional; forwarded to callOpenRouter
+   *   for the per-call requestMs/servedBy/cachedTokens debug line.
    */
-  constructor(config, { fetchFn = fetch } = {}) {
+  constructor(config, { fetchFn = fetch, logger = null } = {}) {
     super();
     this.#apiKey      = config.OPENROUTER_API_KEY;
     this.#model       = config.OPENROUTER_MODEL_RECOMMENDATION;
@@ -170,11 +173,19 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
     // calls silently landing on different-precision hosts.
     this.#provider = {
       sort: config.OPENROUTER_PROVIDER_SORT || 'throughput',
+      ...(config.OPENROUTER_PROVIDER_ORDER?.length
+        ? { order: config.OPENROUTER_PROVIDER_ORDER }
+        : {}),
+      ...(config.OPENROUTER_PROVIDER_ONLY?.length
+        ? { only: config.OPENROUTER_PROVIDER_ONLY }
+        : {}),
+      allow_fallbacks: config.OPENROUTER_PROVIDER_ALLOW_FALLBACKS ?? true,
       ...(config.OPENROUTER_REQUIRE_FULL_PRECISION
         ? { quantizations: ['fp16', 'bf16'] }
         : {}),
     };
     this.#fetchFn     = fetchFn;
+    this.#logger      = logger;
   }
 
   // ── IIdentifiable ───────────────────────────────────────────────────────────
@@ -208,6 +219,7 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
       disableReasoning: this.#disableReasoning,
       provider:         this.#provider,
       fetchFn:          this.#fetchFn,
+      logger:           this.#logger,
     });
 
     const parsed = extractJson(content);

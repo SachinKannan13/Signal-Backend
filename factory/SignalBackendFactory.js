@@ -20,6 +20,9 @@ const { MySQLPool } = require('../engine/infrastructure/db/MySQLPool');
 
 const { OpenRouterProvider } = require('../engine/providers/OpenRouterProvider');
 const { OpenRouterRecommendationProvider } = require('../engine/providers/OpenRouterRecommendationProvider');
+const { GroqProvider } = require('../engine/providers/GroqProvider');
+const { FallbackEvaluator } = require('../engine/providers/FallbackEvaluator');
+const { MockProvider } = require('../engine/providers/MockProvider');
 
 const { WeightedScoringStrategy } = require('../engine/strategies/WeightedScoringStrategy');
 
@@ -49,6 +52,58 @@ const { FeedbackRepository } = require('../repositories/FeedbackRepository');
 // class the main backend uses, just instantiated in a separate Node process
 // with its own environment.
 const config = require('../engine/config/AppConfig');
+
+/**
+ * buildEvaluator — Stage 2's whole integration point (see LATENCY_PLAN.md).
+ * Everything upstream of this function (the pipeline, its stages, scoring,
+ * feedback engine) only ever sees an IEvaluator — this is the ONE place
+ * that decides which concrete provider that is. Swapping EVALUATION_PROVIDER
+ * changes zero lines anywhere else in the codebase.
+ *
+ * config.EVALUATION_PROVIDER:
+ *  'openrouter' (default) → OpenRouterProvider alone, current production
+ *    behavior, completely unchanged for anyone who hasn't touched this var.
+ *  'groq'                  → GroqProvider as primary. If
+ *    config.EVALUATION_FALLBACK_ENABLED (default true), wrapped in
+ *    FallbackEvaluator with OpenRouterProvider as the safety net — a Groq
+ *    outage degrades to OpenRouter's latency rather than failing the request.
+ *  'mock'                  → MockProvider, for local dev without spending
+ *    real API credits. (Tests construct MockProvider directly and don't
+ *    need this — this branch is for `EVALUATION_PROVIDER=mock npm run dev`.)
+ *
+ * @param {AppConfig} cfg
+ * @param {(context: string) => Logger} loggerFactory
+ * @returns {IEvaluator}
+ */
+function buildEvaluator(cfg, loggerFactory) {
+  const provider = (cfg.EVALUATION_PROVIDER || 'openrouter').toLowerCase();
+
+  if (provider === 'mock') {
+    return new MockProvider();
+  }
+
+  if (provider === 'groq') {
+    if (!cfg.GROQ_API_KEY) {
+      throw new Error(
+        'EVALUATION_PROVIDER=groq but GROQ_API_KEY is not set. Set it in .env ' +
+        '(local) or the Vercel dashboard (production), or set EVALUATION_PROVIDER=openrouter.'
+      );
+    }
+    const groq = new GroqProvider(cfg, { logger: loggerFactory('GroqProvider') });
+    if (!cfg.EVALUATION_FALLBACK_ENABLED) {
+      return groq;
+    }
+    const openRouterFallback = new OpenRouterProvider(cfg, { logger: loggerFactory('OpenRouterProvider:Fallback') });
+    return new FallbackEvaluator({
+      primary: groq,
+      fallback: openRouterFallback,
+      logger: loggerFactory('FallbackEvaluator'),
+    });
+  }
+
+  // Default / 'openrouter' — unchanged from before Stage 2 existed.
+  return new OpenRouterProvider(cfg, { logger: loggerFactory('OpenRouterProvider') });
+}
 
 function createSignalBackend() {
   const logger = (context) => new Logger(context);
@@ -94,8 +149,11 @@ function createSignalBackend() {
   });
   memoryStore.load();
 
-  const aiProvider = new OpenRouterProvider(config);
-  const recommendationProvider = new OpenRouterRecommendationProvider(config);
+  const aiProvider = buildEvaluator(config, logger);
+  const recommendationProvider = new OpenRouterRecommendationProvider(
+    config,
+    { logger: logger('OpenRouterRecommendationProvider') }
+  );
 
   const scoringStrategy = new WeightedScoringStrategy();
 
@@ -166,4 +224,4 @@ function createSignalBackend() {
   };
 }
 
-module.exports = { createSignalBackend };
+module.exports = { createSignalBackend, buildEvaluator };

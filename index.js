@@ -24,118 +24,139 @@ const { createHealthRouter } = require('./routes/health');
 const { createRateLimiter } = require('./middleware/rateLimiter');
 const { SignalProcessor } = require('./services/SignalProcessor');
 
-// ASPIRE_TO_SIGNAL_KEY is the ONLY thing standing between the internet and
-// /api/signal (which triggers real OpenRouter spend and reads production
-// user/task data). Unlike the OPENROUTER_* vars, it isn't part of the shared
-// AppConfig (see comment below), so nothing else in the codebase enforces
-// its presence — a missing header compared against a missing env var
-// (undefined !== undefined → false) would otherwise let every request
-// through. Fail loudly and immediately instead, mirroring how AppConfig's
-// requireString() treats OPENROUTER_API_KEY.
-if (!process.env.ASPIRE_TO_SIGNAL_KEY || !process.env.ASPIRE_TO_SIGNAL_KEY.trim()) {
-  throw new Error(
-    'ASPIRE_TO_SIGNAL_KEY is not set — refusing to boot with an unauthenticated /api/signal endpoint. ' +
-    'Set it in .env (local) or the Vercel dashboard (production).'
-  );
+let cachedApp = null;
+let cachedBootstrap = null;
+let processHandlersRegistered = false;
+
+function registerProcessHandlers(logger) {
+  if (processHandlersRegistered) return;
+  processHandlersRegistered = true;
+
+  process.on('unhandledRejection', (error) => {
+    logger.error('Unhandled rejection in signal backend', error instanceof Error ? error : new Error(String(error)));
+  });
+
+  process.on('uncaughtException', (error) => {
+    logger.error('Uncaught exception in signal backend — exiting', error);
+    process.exit(1);
+  });
 }
 
-const {
-  pipeline, aiProvider, recommendationProvider, mysqlPool,
-  userTaskLookupRepository, feedbackRepository,
-  config, logger,
-} = createSignalBackend();
+function createApp() {
+  if (cachedApp) {
+    return cachedApp;
+  }
 
-// Callback config — new env vars, not part of the shared AppConfig (that
-// file is vendored engine code shared conceptually with backend/; these are
-// signal_backend-specific to the aspire integration). See README / .env.example.
-const callbackUrl = process.env.ASPIRE_CALLBACK_URL || '';
-const callbackApiKey = process.env.SIGNAL_TO_ASPIRE_KEY || '';
+  // ASPIRE_TO_SIGNAL_KEY is the ONLY thing standing between the internet and
+  // /api/signal (which triggers real OpenRouter spend and reads production
+  // user/task data). Unlike the OPENROUTER_* vars, it isn't part of the shared
+  // AppConfig (see comment below), so nothing else in the codebase enforces
+  // its presence — a missing header compared against a missing env var
+  // (undefined !== undefined → false) would otherwise let every request
+  // through. Fail loudly and immediately instead, mirroring how AppConfig's
+  // requireString() treats OPENROUTER_API_KEY.
+  if (!process.env.ASPIRE_TO_SIGNAL_KEY || !process.env.ASPIRE_TO_SIGNAL_KEY.trim()) {
+    throw new Error(
+      'ASPIRE_TO_SIGNAL_KEY is not set — refusing to boot with an unauthenticated /api/signal endpoint. ' +
+      'Set it in .env (local) or the Vercel dashboard (production).'
+    );
+  }
 
-const signalProcessor = new SignalProcessor({
-  pipeline,
-  userTaskLookupRepository,
-  feedbackRepository,
-  logger,
-  callbackUrl,
-  callbackApiKey,
-});
+  const {
+    pipeline, aiProvider, recommendationProvider, mysqlPool,
+    userTaskLookupRepository, feedbackRepository,
+    config, logger,
+  } = createSignalBackend();
 
-const app = express();
+  // Callback config — new env vars, not part of the shared AppConfig (that
+  // file is vendored engine code shared conceptually with backend/; these are
+  // signal_backend-specific to the aspire integration). See README / .env.example.
+  const callbackUrl = process.env.ASPIRE_CALLBACK_URL || '';
+  const callbackApiKey = process.env.SIGNAL_TO_ASPIRE_KEY || '';
 
-// Cold-start tracking. On Vercel, a fresh function invocation (no warm
-// instance available) pays real extra latency before your own code even
-// runs — without this flag, a slow cold-start request and a slow model
-// call are indistinguishable in the logs, and P95 becomes unreadable.
-// Flipped to false by routes/signal.js after the first successful response
-// on this instance; stays true for every request until then.
-const BOOT_AT = Date.now();
-app.locals.coldStart = true;
-app.locals.bootAt = BOOT_AT;
+  const signalProcessor = new SignalProcessor({
+    pipeline,
+    userTaskLookupRepository,
+    feedbackRepository,
+    logger,
+    callbackUrl,
+    callbackApiKey,
+  });
 
-app.use(cors({
-  origin: true,
-  methods: ['GET', 'POST', 'OPTIONS'],
-}));
-app.use(express.json());
+  const app = express();
 
-// Correlation id — generated before auth/lookups run so even a 401/400/404
-// (which never reach SignalProcessor's locally-generated feedbackId) can be
-// traced end-to-end in the logs. Echoed back on the response so aspire_backend
-// can log the same id on its side.
-app.use((req, res, next) => {
-  req.correlationId = req.headers['x-correlation-id'] || crypto.randomUUID();
-  res.setHeader('x-correlation-id', req.correlationId);
-  next();
-});
+  // Cold-start tracking. On Vercel, a fresh function invocation (no warm
+  // instance available) pays real extra latency before your own code even
+  // runs — without this flag, a slow cold-start request and a slow model
+  // call are indistinguishable in the logs, and P95 becomes unreadable.
+  // Flipped to false by routes/signal.js after the first successful response
+  // on this instance; stays true for every request until then.
+  const BOOT_AT = Date.now();
+  app.locals.coldStart = true;
+  app.locals.bootAt = BOOT_AT;
 
-app.use('/health', createHealthRouter({ aiProvider, recommendationProvider, mysqlPool }));
+  app.use(cors({
+    origin: true,
+    methods: ['GET', 'POST', 'OPTIONS'],
+  }));
+  app.use(express.json());
 
-// Coarse, best-effort request quota in front of /api/signal — protects
-// against a leaked/misused ASPIRE_TO_SIGNAL_KEY driving unbounded OpenRouter
-// spend. In-memory per-instance only (Vercel can run many concurrent
-// instances, each with its own counter) — a real backstop needs a shared
-// store, but this bounds the damage from a single hot instance today.
-const signalRateLimiter = createRateLimiter({
-  windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000,
-  max: Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 120,
-  logger: logger,
-});
+  // Correlation id — generated before auth/lookups run so even a 401/400/404
+  // (which never reach SignalProcessor's locally-generated feedbackId) can be
+  // traced end-to-end in the logs. Echoed back on the response so aspire_backend
+  // can log the same id on its side.
+  app.use((req, res, next) => {
+    req.correlationId = req.headers['x-correlation-id'] || crypto.randomUUID();
+    res.setHeader('x-correlation-id', req.correlationId);
+    next();
+  });
 
-// Auth — /api/signal is a networked call between two production services
-// now, not an open local-dev endpoint. requireApiKey checks x-api-key
-// against ASPIRE_TO_SIGNAL_KEY (constant-time compare).
-app.use(
-  '/api/signal',
-  signalRateLimiter,
-  requireApiKey(logger),
-  createSignalRouter({ signalProcessor, logger })
-);
+  app.use('/health', createHealthRouter({ aiProvider, recommendationProvider, mysqlPool }));
 
-app.use((error, req, res, next) => { // eslint-disable-line no-unused-vars
-  logger.error(`Unexpected error on ${req.method} ${req.url}`, error, { method: req.method, url: req.url });
-  res.status(500).json({ error: error.message || 'Internal server error' });
-});
+  // Coarse, best-effort request quota in front of /api/signal — protects
+  // against a leaked/misused ASPIRE_TO_SIGNAL_KEY driving unbounded OpenRouter
+  // spend. In-memory per-instance only (Vercel can run many concurrent
+  // instances, each with its own counter) — a real backstop needs a shared
+  // store, but this bounds the damage from a single hot instance today.
+  const signalRateLimiter = createRateLimiter({
+    windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000,
+    max: Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 120,
+    logger: logger,
+  });
 
-// Startup check (async — never blocks boot). mysqlPool is used ONLY for the
-// read-only users/customers/tasks/taskUpdateFeedbacks lookups — signal_backend
-// owns no tables and performs no writes.
-mysqlPool.healthCheck().catch(() => {});
-
-if (!callbackUrl || !callbackApiKey) {
-  logger.warn(
-    'ASPIRE_CALLBACK_URL / SIGNAL_TO_ASPIRE_KEY not set — Gen 2 recommendations will fail to deliver ' +
-    'until these are configured.'
+  // Auth — /api/signal is a networked call between two production services
+  // now, not an open local-dev endpoint. requireApiKey checks x-api-key
+  // against ASPIRE_TO_SIGNAL_KEY (constant-time compare).
+  app.use(
+    '/api/signal',
+    signalRateLimiter,
+    requireApiKey(logger),
+    createSignalRouter({ signalProcessor, logger })
   );
+
+  app.use((error, req, res, next) => { // eslint-disable-line no-unused-vars
+    logger.error(`Unexpected error on ${req.method} ${req.url}`, error, { method: req.method, url: req.url });
+    res.status(500).json({ error: error.message || 'Internal server error' });
+  });
+
+  // Startup check (async — never blocks boot). mysqlPool is used ONLY for the
+  // read-only users/customers/tasks/taskUpdateFeedbacks lookups — signal_backend
+  // owns no tables and performs no writes.
+  mysqlPool.healthCheck().catch(() => {});
+
+  if (!callbackUrl || !callbackApiKey) {
+    logger.warn(
+      'ASPIRE_CALLBACK_URL / SIGNAL_TO_ASPIRE_KEY not set — Gen 2 recommendations will fail to deliver ' +
+      'until these are configured.'
+    );
+  }
+
+  registerProcessHandlers(logger);
+
+  cachedBootstrap = { config, logger };
+  cachedApp = app;
+  return app;
 }
-
-process.on('unhandledRejection', (error) => {
-  logger.error('Unhandled rejection in signal backend', error instanceof Error ? error : new Error(String(error)));
-});
-
-process.on('uncaughtException', (error) => {
-  logger.error('Uncaught exception in signal backend — exiting', error);
-  process.exit(1);
-});
 
 // Vercel invokes this module per-request via api/index.js and never calls
 // app.listen() itself — Vercel functions aren't long-lived processes. Only
@@ -143,6 +164,9 @@ process.on('uncaughtException', (error) => {
 // only make sense for a long-lived process) when this file is run directly
 // (local dev / a traditional Node host).
 if (require.main === module) {
+  const app = createApp();
+  const { config, logger } = cachedBootstrap;
+
   const server = app.listen(config.PORT, () => {
     logger.info('Signal backend started', { port: config.PORT });
   });
@@ -156,4 +180,4 @@ if (require.main === module) {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-module.exports = { app };
+module.exports = { createApp };

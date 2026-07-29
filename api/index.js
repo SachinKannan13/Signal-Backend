@@ -5,6 +5,9 @@
 // its own app.listen() call so requiring it here never binds a port).
 'use strict';
 
-const { app } = require('../index');
+const { createApp } = require('../index');
 
-module.exports = app;
+module.exports = (req, res) => {
+  const app = createApp();
+  return app(req, res);
+};

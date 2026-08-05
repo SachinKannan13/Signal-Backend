@@ -59,9 +59,18 @@ async function deliverRecommendationCallback(payload, {
       });
 
       if (response.ok) {
-        if (attempt > 1) {
-          logger.info('Aspire callback landed after retry', { feedbackId: payload.feedbackId, attempt });
+        let responseBody;
+        try {
+          responseBody = await response.clone().text();
+        } catch {
+          responseBody = null;
         }
+        logger.info('Aspire callback delivered', {
+          feedbackId: payload.feedbackId,
+          attempt,
+          status: response.status,
+          responseBody: responseBody ? responseBody.slice(0, 500) : null,
+        });
         return true;
       }
 

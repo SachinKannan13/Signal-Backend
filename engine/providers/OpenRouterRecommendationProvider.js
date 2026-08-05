@@ -23,6 +23,8 @@ const { callOpenRouter, extractJson } = require('./shared/openRouterHttp');
  * OUTPUT: ONE recommendation, hard-capped at ~30 words (1–2 sentences).
  *
  * MODEL: config.OPENROUTER_MODEL_RECOMMENDATION (independent of evaluation model).
+ * PROVIDER ROUTING: config.OPENROUTER_RECOMMENDATION_PROVIDER_* (independent
+ * of the evaluation call's provider routing — see AppConfig.js).
  *
  * LAYER: Infrastructure/Providers — talks outward to OpenRouter API only.
  */
@@ -168,18 +170,23 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
     this.#maxTokens        = config.OPENROUTER_MAX_TOKENS_RECOMMENDATION ?? 600;
     this.#disableReasoning = config.OPENROUTER_DISABLE_REASONING ?? true;
     // Gen 2 has no synchronous caller waiting, so this isn't a latency fix
-    // here — but there's no reason to leave it on the slow host either, and
-    // keeping both providers' routing preferences consistent avoids the two
-    // calls silently landing on different-precision hosts.
+    // here — but there's no reason to leave it on the slow host either.
+    // Uses the OPENROUTER_RECOMMENDATION_PROVIDER_* vars (independent of Gen
+    // 1's evaluation-call routing — see AppConfig.js) so this model's
+    // provider hierarchy can be tuned without touching Gen 1 at all. Each
+    // falls back to the shared OPENROUTER_PROVIDER_* value when unset.
     this.#provider = {
       sort: config.OPENROUTER_PROVIDER_SORT || 'throughput',
-      ...(config.OPENROUTER_PROVIDER_ORDER?.length
-        ? { order: config.OPENROUTER_PROVIDER_ORDER }
+      ...(config.OPENROUTER_RECOMMENDATION_PROVIDER_ORDER?.length
+        ? { order: config.OPENROUTER_RECOMMENDATION_PROVIDER_ORDER }
         : {}),
-      ...(config.OPENROUTER_PROVIDER_ONLY?.length
-        ? { only: config.OPENROUTER_PROVIDER_ONLY }
+      ...(config.OPENROUTER_RECOMMENDATION_PROVIDER_ONLY?.length
+        ? { only: config.OPENROUTER_RECOMMENDATION_PROVIDER_ONLY }
         : {}),
-      allow_fallbacks: config.OPENROUTER_PROVIDER_ALLOW_FALLBACKS ?? true,
+      ...(config.OPENROUTER_RECOMMENDATION_PROVIDER_IGNORE?.length
+        ? { ignore: config.OPENROUTER_RECOMMENDATION_PROVIDER_IGNORE }
+        : {}),
+      allow_fallbacks: config.OPENROUTER_RECOMMENDATION_PROVIDER_ALLOW_FALLBACKS ?? true,
       ...(config.OPENROUTER_REQUIRE_FULL_PRECISION
         ? { quantizations: ['fp16', 'bf16'] }
         : {}),

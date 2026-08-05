@@ -254,6 +254,74 @@ class AppConfig {
      */
     this.OPENROUTER_REQUIRE_FULL_PRECISION = optionalBoolean('OPENROUTER_REQUIRE_FULL_PRECISION', false);
 
+    // ── Recommendation-only provider routing (Gen 2 — deepseek-v4-flash) ───────
+    //
+    // OPENROUTER_PROVIDER_* above is shared with the evaluation call (Gen 1,
+    // llama-3.3-70b-instruct via Groq) — changing it would silently move Gen 1
+    // off Groq too. These four vars let Gen 2's routing be tuned independently,
+    // without touching Gen 1 at all. Each falls back to the shared
+    // OPENROUTER_PROVIDER_* value (or an empty list for IGNORE, which has no
+    // shared equivalent) when unset, so leaving these blank reproduces the
+    // exact previous behavior.
+    //
+    // Hierarchy semantics: ORDER is the preferred try-first list ("main
+    // providers"), ONLY is the hard closed set routing can never leave (also
+    // acts as the "fallback provider" — whatever's in ONLY but not in ORDER is
+    // only reached if every ORDER provider is unavailable and
+    // ALLOW_FALLBACKS=true), and IGNORE is a belt-and-suspenders explicit
+    // exclusion that applies even if ONLY is left blank.
+    //
+    // Example (current production intent): main providers GMICloud + Novita,
+    // fallback StreamLake, DigitalOcean never used:
+    //   OPENROUTER_RECOMMENDATION_PROVIDER_ORDER=gmicloud,novita
+    //   OPENROUTER_RECOMMENDATION_PROVIDER_ONLY=gmicloud,novita,streamlake
+    //   OPENROUTER_RECOMMENDATION_PROVIDER_IGNORE=digitalocean
+    //   OPENROUTER_RECOMMENDATION_PROVIDER_ALLOW_FALLBACKS=true
+
+    /**
+     * Ordered list of provider slugs to try FIRST for the recommendation call.
+     * Falls back to OPENROUTER_PROVIDER_ORDER when unset.
+     * @type {string[]}
+     */
+    this.OPENROUTER_RECOMMENDATION_PROVIDER_ORDER = optionalCsv(
+      'OPENROUTER_RECOMMENDATION_PROVIDER_ORDER',
+      this.OPENROUTER_PROVIDER_ORDER
+    );
+
+    /**
+     * Hard allow-list for the recommendation call — routing can never leave
+     * this set, regardless of ORDER/ALLOW_FALLBACKS. Falls back to
+     * OPENROUTER_PROVIDER_ONLY when unset.
+     * @type {string[]}
+     */
+    this.OPENROUTER_RECOMMENDATION_PROVIDER_ONLY = optionalCsv(
+      'OPENROUTER_RECOMMENDATION_PROVIDER_ONLY',
+      this.OPENROUTER_PROVIDER_ONLY
+    );
+
+    /**
+     * Provider slugs to hard-exclude from the recommendation call no matter
+     * what (e.g. a host you've decided never to use). No shared equivalent —
+     * defaults to empty (nothing excluded).
+     * @type {string[]}
+     */
+    this.OPENROUTER_RECOMMENDATION_PROVIDER_IGNORE = optionalCsv(
+      'OPENROUTER_RECOMMENDATION_PROVIDER_IGNORE',
+      []
+    );
+
+    /**
+     * Whether the recommendation call may fall back beyond
+     * OPENROUTER_RECOMMENDATION_PROVIDER_ORDER (to the rest of the ONLY set,
+     * or to any provider if ONLY is empty) when the preferred providers are
+     * unavailable. Falls back to OPENROUTER_PROVIDER_ALLOW_FALLBACKS when unset.
+     * @type {boolean}
+     */
+    this.OPENROUTER_RECOMMENDATION_PROVIDER_ALLOW_FALLBACKS = optionalBoolean(
+      'OPENROUTER_RECOMMENDATION_PROVIDER_ALLOW_FALLBACKS',
+      this.OPENROUTER_PROVIDER_ALLOW_FALLBACKS
+    );
+
     // ── Evaluation provider selection (Stage 2 — see LATENCY_PLAN.md) ───────────
     //
     // OpenRouter remains the default: this section adds a direct fast-provider

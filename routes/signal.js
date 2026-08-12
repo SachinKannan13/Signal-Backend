@@ -6,7 +6,6 @@
 
 const crypto = require('crypto');
 const express = require('express');
-const { waitUntil } = require('@vercel/functions');
 const { ValidationError } = require('../engine/errors');
 const { NotFoundError } = require('../services/SignalProcessor');
 
@@ -55,11 +54,17 @@ function requireApiKey(logger) {
  * POST /api/signal  { userId, taskId, textUpdate, programId? }
  *   1. Resolves user/task/updateCount (concurrent lookups).
  *   2. Runs Generation 1 (feedback) synchronously and responds ~2-3s later.
- *   3. Kicks off Generation 2 (recommendation) in the background, kept
- *      alive via Vercel's waitUntil() so the invocation isn't frozen/torn
- *      down before it finishes — see services/SignalProcessor.js. This never
- *      blocks or delays the HTTP response and never surfaces failures over
- *      HTTP; the result is delivered later via the aspire callback.
+ *   3. Kicks off Generation 2 (recommendation) in the background. On this
+ *      persistent Node process the event loop keeps the promise alive on its
+ *      own — nothing freezes the process after a response goes out, unlike
+ *      Vercel's serverless functions — see services/SignalProcessor.js. This
+ *      never blocks or delays the HTTP response and never surfaces failures
+ *      over HTTP; the result is delivered later via the aspire callback.
+ *      NOTE: an in-flight Gen 2 job is still lost if the process exits
+ *      (deploy restart, crash, `pm2 reload`) before it finishes — there is
+ *      no persisted "pending" job to resume. Fine for occasional restarts at
+ *      low volume; if that loss rate ever matters, move Gen 2 to a queue
+ *      (see DEPLOY_AWS_EC2.md).
  *
  * @param {{ signalProcessor: import('../services/SignalProcessor').SignalProcessor, logger: object }} deps
  */
@@ -137,15 +142,19 @@ function createSignalRouter({ signalProcessor, logger }) {
       recommendationStatus: 'pending',
     });
 
-    // GEN 2 — starts only after the response above has been sent. Wrapped in
-    // waitUntil() so the Vercel invocation stays alive until this resolves,
-    // even though the response has already gone out. Never throws (see
-    // SignalProcessor#runBackgroundRecommendation).
-    waitUntil(
-      signalProcessor.runBackgroundRecommendation(outcome).catch((error) => {
+    // GEN 2 — starts only after the response above has been sent. No
+    // keep-alive wrapper needed here: this process stays up on its own (see
+    // the doc comment above). Never throws (see
+    // SignalProcessor#runBackgroundRecommendation). Tracked in
+    // app.locals.inFlightJobs so a SIGTERM shutdown (index.js) can drain it
+    // instead of dropping it mid-flight.
+    const inFlightJobs = req.app.locals.inFlightJobs;
+    const job = signalProcessor.runBackgroundRecommendation(outcome)
+      .catch((error) => {
         logger.error('runBackgroundRecommendation rejected unexpectedly', error, { correlationId, feedbackId });
       })
-    );
+      .finally(() => inFlightJobs?.delete(job));
+    inFlightJobs?.add(job);
   });
 
   return router;

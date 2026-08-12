@@ -85,6 +85,12 @@ function createApp() {
 
   const app = express();
 
+  // Tracks Gen 2 (recommendation) jobs currently running in the background
+  // (see routes/signal.js), so a SIGTERM/SIGINT shutdown can drain them
+  // before the process exits instead of silently dropping whatever was
+  // mid-flight — see the shutdown() handler below.
+  app.locals.inFlightJobs = new Set();
+
   // Cold-start tracking. On Vercel, a fresh function invocation (no warm
   // instance available) pays real extra latency before your own code even
   // runs — without this flag, a slow cold-start request and a slow model
@@ -171,10 +177,37 @@ if (require.main === module) {
     logger.info('Signal backend started', { port: config.PORT });
   });
 
+  // Grace period for shutdown: stop accepting new connections, then let any
+  // Gen 2 recommendation jobs already in flight finish and deliver their
+  // callback before exiting. Without this, every deploy/restart silently
+  // drops whatever recommendation was mid-flight (see routes/signal.js —
+  // there is no persisted "pending" job to resume, no pull/GET fallback).
+  // Must stay comfortably under whatever SIGKILL grace period the process
+  // manager enforces (systemd default 90s; set TimeoutStopSec >= 35s to be
+  // safe — see DEPLOY_AWS_EC2.md).
+  const SHUTDOWN_DRAIN_MS = 25_000;
+
   function shutdown(signal) {
     logger.info(`Received ${signal} — shutting down signal backend`);
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(1), 10_000).unref();
+
+    const forceExit = setTimeout(() => {
+      logger.warn(
+        `Shutdown grace period (${SHUTDOWN_DRAIN_MS}ms) elapsed with jobs still in flight — forcing exit`,
+        { inFlightJobs: app.locals.inFlightJobs.size }
+      );
+      process.exit(1);
+    }, SHUTDOWN_DRAIN_MS);
+    forceExit.unref();
+
+    server.close(async () => {
+      const inFlight = app.locals.inFlightJobs;
+      if (inFlight.size > 0) {
+        logger.info(`Draining ${inFlight.size} in-flight background job(s) before exit`);
+        await Promise.allSettled([...inFlight]);
+      }
+      clearTimeout(forceExit);
+      process.exit(0);
+    });
   }
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));

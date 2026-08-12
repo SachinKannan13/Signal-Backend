@@ -16,6 +16,22 @@ function createRateLimiter({ windowMs = 60_000, max = 120, logger, keyFn } = {})
   const buckets = new Map(); // key -> { count, resetAt }
   const resolveKey = keyFn ?? ((req) => req.headers['x-api-key'] || req.ip);
 
+  // This runs BEFORE requireApiKey, so any unauthenticated request (bots,
+  // scanners) creates a bucket keyed by IP. On Vercel that was self-limiting
+  // — serverless instances recycle often, capping Map growth for free. On a
+  // long-lived EC2 process nothing recycles it, so without eviction this
+  // leaks memory for as long as the process stays up. Sweep expired buckets
+  // on a fixed interval; unref() so the timer never keeps the process alive
+  // on its own and shutdown isn't blocked waiting on it.
+  const sweepIntervalMs = Math.max(windowMs, 60_000);
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [key, bucket] of buckets) {
+      if (bucket.resetAt <= now) buckets.delete(key);
+    }
+  }, sweepIntervalMs);
+  sweep.unref();
+
   return function rateLimiter(req, res, next) {
     const key = resolveKey(req) || 'unknown';
     const now = Date.now();

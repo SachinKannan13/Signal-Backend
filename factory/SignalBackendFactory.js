@@ -46,6 +46,7 @@ const { AIProcessingPipeline } = require('../engine/pipeline/AIProcessingPipelin
 
 const { UserTaskLookupRepository } = require('../repositories/UserTaskLookupRepository');
 const { FeedbackRepository } = require('../repositories/FeedbackRepository');
+const { AiContextRepository } = require('../repositories/AiContextRepository');
 
 // Reads env vars from THIS process (signal_backend/.env, loaded by
 // signal_backend/index.js before this file is required) — same frozen-singleton
@@ -211,6 +212,10 @@ function createSignalBackend() {
   // repositories/FeedbackRepository.js.
   const feedbackRepository = new FeedbackRepository(mysqlPool, logger('FeedbackRepository'));
 
+  // READ-ONLY — hab_aicontexts (P2) and hab_usercoachingprofiles (P3), both written by aspire and read
+  // only behind AICONTEXT_ENABLED / TRAJECTORY_CONTEXT_ENABLED. Missing tables = "no data".
+  const aiContextRepository = new AiContextRepository(mysqlPool, logger('AiContextRepository'));
+
   return {
     pipeline,
     aiProvider,
@@ -219,6 +224,7 @@ function createSignalBackend() {
     mysqlPool,
     userTaskLookupRepository,
     feedbackRepository,
+    aiContextRepository,
     config,
     logger: logger('SignalBackend'),
   };

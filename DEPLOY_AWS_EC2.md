@@ -89,6 +89,21 @@ cp .env.example .env
 # SIGNAL_TO_ASPIRE_KEY, ASPIRE_CALLBACK_URL, PORT, etc.)
 ```
 
+### Feedback-redesign features (always on, no `.env` lines)
+
+Deploy this build **before** the matching Aspire build (CONTRACT.md "Deploy order"). It is backward
+compatible with the old Aspire. There is nothing to add to `.env`: domain context, `hab_aicontexts`,
+trajectory, deterministic scoring and the exact-repeat cap are always on, and every optional lookup is
+tolerant of a missing table or grant.
+
+DB grants (owner runs them; signal only ever SELECTs): the signal DB login needs `SELECT` on
+`programs`, `hab_aicontexts`, `hab_usercoachingprofiles`, `hab_taskupdateaimeta`,
+`taskUpdateRecommendations` — see `feedback-redesign/phase0.sql` section 2. A missing table/grant is not
+fatal: it logs one warning and the feature is skipped. See README "Feature flags".
+
+The new `POST /api/recommendation/regenerate` endpoint uses the same `ASPIRE_TO_SIGNAL_KEY` and the
+same in-flight-job draining on SIGTERM as `/api/signal`.
+
 ### Run it as a systemd service (recommended over `nohup`/screen)
 
 `/etc/systemd/system/signal-backend.service`:

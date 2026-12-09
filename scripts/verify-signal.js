@@ -108,7 +108,12 @@ class FakePool {
       return matches[0] ? [matches[0]] : [];
     }
 
-    throw new Error(`FakePool: unhandled query — ${sql}`);
+    // Optional context queries added by the redesign (designation, programs, hab_* tables, history
+    // excerpts) are not part of this original fixture: answer them like a database that does not
+    // have them, which the repositories tolerate (no extra context, prompts as before).
+    const err = new Error(`FakePool: no such table/column for — ${sql}`);
+    err.code = 'ER_NO_SUCH_TABLE';
+    throw err;
   }
 
   // Test helper — simulates aspire persisting a taskUpdateFeedbacks row

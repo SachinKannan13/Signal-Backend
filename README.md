@@ -72,8 +72,10 @@ DOCUMENTATION.md §10 for the full checklist.
 Headers: `x-api-key: <ASPIRE_TO_SIGNAL_KEY>`
 
 ```json
-{ "userId": 123, "taskId": 45, "textUpdate": "Finished the client deck and sent it for review.", "programId": 7 }
+{ "userId": 123, "taskId": 45, "textUpdate": "Finished the client deck and sent it for review.", "programId": 7, "taskUploadId": 9001 }
 ```
+
+`programId` and `taskUploadId` are optional (an old caller without them works unchanged).
 
 Response `201` (~2-3s):
 
@@ -86,9 +88,24 @@ Response `201` (~2-3s):
   "feedback": "…18-30 words…",
   "scores": { "uvs": 78, "eqs": 2, "score": 81.5, "validityLabel": "GOOD", "qualityLabel": "High-Quality Execution" },
   "reflectedPrevFeedback": "yes",
-  "recommendationStatus": "pending"
+  "recommendationStatus": "pending",
+  "evaluationFailed": false,
+  "taskUploadId": 9001,
+  "details": {
+    "relevance": 20, "specificity": 18, "authenticity": 20, "structure": 20,
+    "action": 1, "process": 1, "outcome": 0,
+    "repetitionFlag": "NONE", "textHash": "<sha256 of lowercased, whitespace-collapsed, trimmed text>",
+    "genModel": "<model id>", "promptVersion": "sig-2026.12.1", "latencyMs": 1840, "failureReason": null
+  }
 }
 ```
+
+`evaluationFailed`, `taskUploadId` and `details` are the optional fields added by the
+feedback redesign ([CONTRACT.md](../../aspire_backend-version-1-2/feedback-redesign/CONTRACT.md)
+sections 1-3). When the Gen 1 AI call failed after retries, `evaluationFailed` is `true`
+(the zero scores and fallback feedback text are still sent for old Aspire builds), the
+`details` pillars/flags are `null` and `details.failureReason` says why. Old consumers
+ignore all three fields.
 
 Errors: `401` (bad/missing API key), `400` (missing fields / validation),
 `404` (`user not found` / `task not found`), `500` (unexpected).
@@ -96,8 +113,33 @@ Errors: `401` (bad/missing API key), `400` (missing fields / validation),
 The recommendation is never returned by this endpoint — it's delivered
 later via `POST {ASPIRE_CALLBACK_URL}` with `x-api-key: SIGNAL_TO_ASPIRE_KEY`:
 `{ feedbackId, recommendation, status: 'ready' }` or `{ feedbackId, status: 'failed' }`.
+The payload now also carries (optional) `taskUploadId`, `recFocus`, `recAttempts`, `recLatencyMs`
+and, on failure, `failureReason`. **An invalid / empty / fallback recommendation is always
+sent as `status: 'failed'` with no text** (after ONE extra attempt inside the Gen 2 stage) —
+the strings "No Update Submitted", "Evaluation failed - …" and "Recommendation could not be
+generated - …" are never delivered as `ready`.
 
 See [CALLBACK_INTEGRATION.md](/D:/aspire-habit-evaluator/signal_backend/CALLBACK_INTEGRATION.md) for the local mock-server workflow and the production callback contract the integrating application must implement.
+
+### `POST /api/recommendation/regenerate`
+
+Headers: `x-api-key: <ASPIRE_TO_SIGNAL_KEY>` (constant-time compare, same quota as `/api/signal`).
+
+```json
+{ "taskUploadId": 9001 }
+```
+
+Re-runs **Gen 2 only** for an update whose recommendation is missing/failed. Responds `202`
+immediately (`{ "status": "accepted", "taskUploadId": 9001 }`); the job (tracked in
+`app.locals.inFlightJobs`, drained on SIGTERM) reads the upload text, task, stored feedback
+row and the user's history from the DB **read-only**, and then calls the normal callback with
+`feedbackId` (= the stored `signalFeedbackId`) and `taskUploadId`. `404` when the upload,
+its text, its feedback row, the user or the task is missing; `400` for a bad body; `401`
+without the key. Idempotent: a repeat call while the job runs starts nothing new
+(`alreadyRunning: true`); a later call simply regenerates and re-delivers.
+If Aspire has written a `hab_taskupdateaimeta` row, the real pillars/flags are used; otherwise
+they are approximated from the stored UVS/EQS (flags from EQS 1/2/3 = action / +process /
++outcome). Only history *before* this update (`updateCount <` its own) is passed to Gen 2.
 
 ### `GET /health`
 
@@ -105,11 +147,38 @@ See [CALLBACK_INTEGRATION.md](/D:/aspire-habit-evaluator/signal_backend/CALLBACK
 { "status": "ok", "service": "aspire-habit-evaluator-signal-backend", "aiProvider": "OpenRouter", "recommendationProvider": "OpenRouterRecommendation" }
 ```
 
+## Feedback redesign features (always on)
+
+There are no environment switches for the redesign: nothing reads `.env` for it, so no new `.env` line is needed.
+
+- **Domain context** — a `DOMAIN CONTEXT` block (program name + description, normalised designation) goes into the Gen 1 and Gen 2 user prompts, plus a system rule "interpret ambiguous task terms inside this domain, never suggest outside topics". Skipped silently when data is missing.
+- **`hab_aicontexts`** — read per program (falls back to customer, cached 5 min); enriches the block with field / audience / brief / glossary / avoid-topics. `goodExample` is used only on a participant's first update of a task or when their `hab_usercoachingprofiles` row says they are struggling.
+- **Trajectory** — Gen 2 gets the last 3 ok updates (≤200-char excerpts + score + reflected flag), the last 3 delivered recommendations and the `hab_usercoachingprofiles` row; the focus is chosen in code (relevance 0 → task behaviour, repeat → what is new, else the weakest pillar/flag).
+- **Deterministic scoring** — Gen 1 `temperature: 0` + `seed` 42 (best effort, depends on the upstream host), a "polish / length / English fluency must not change scores" calibration rule, and exact-repeat detection: the same sha256 `textHash` as an earlier **ok** update of the same user + program/task name sets the repetition flag to `REPEAT` and caps the score at 3 (scale 0-10).
+- **Soft budget** — optional context lookups on the Gen 1 path wait at most 1500 ms; on timeout/error the prompt simply has no extra context.
+- Also always on: `evaluationFailed` + `taskUploadId` echo + `details`, failed-not-ready Gen 2 with one extra attempt, `status = 'ok'` filter in the history queries, history keyed by program + task **name** (falls back to the old `taskId` key if the join or columns are not readable), and `POST /api/recommendation/regenerate`.
+
+To change a constant (cap score, seed, budget) edit `engine/config/featureFlags.js`.
+
+**Database access** (all SELECT; nothing is ever written): the read-only login needs `SELECT` on `programs`, `hab_aicontexts`, `hab_usercoachingprofiles`, `hab_taskupdateaimeta`, `taskUpdateRecommendations` (see `feedback-redesign/phase0.sql` section 2). A missing table or grant is logged once at `warn` and the service carries on without that context.
+
 ## Verification
 
 ```bash
-node scripts/verify-signal.js
+npm test                              # both scripts below
+node scripts/verify-signal.js         # original smoke test
+node scripts/test-feedback-redesign.js   # redesign tests P1-P4 (fake pool, mock providers, fake fetch; no DB / network / LLM)
 ```
+
+Live quality eval of the redesign (owner-run, calls the real LLM — never automatic):
+
+```bash
+node scripts/eval-quality.js
+```
+
+The golden set now includes identical-text pairs, informal-vs-polished pairs and an
+ambiguous-term domain case (`data/eval/golden-set.json`); see the header of
+`scripts/eval-quality.js`.
 
 Dependency-free smoke test (fake MySQL pool, mock AI providers, faked
 callback HTTP call) — 12 checks covering updateCount progression, the
@@ -127,11 +196,14 @@ signal_backend/
   engine/                           — vendored, self-contained evaluation engine
   factory/SignalBackendFactory.js   — composition root
   repositories/
-    UserTaskLookupRepository.js     — read-only users/customers/tasks queries (MySQL)
-    FeedbackRepository.js           — read-only taskUpdateFeedbacks queries (MySQL)
+    UserTaskLookupRepository.js     — read-only users/customers/tasks/programs queries (MySQL)
+    FeedbackRepository.js           — read-only taskUpdateFeedbacks history / trajectory queries (MySQL)
+    AiContextRepository.js          — read-only hab_aicontexts / hab_usercoachingprofiles / hab_taskupdateaimeta (tolerant of missing tables)
   services/
     SignalProcessor.js              — the one new orchestration/business-logic file
-    aspireCallback.js               — Gen 2 delivery (retry/backoff/logging)
+    aspireCallback.js               — Gen 2 delivery (retry/backoff/logging; never sends a fallback as "ready")
+    details.js                      — response `details` + callback payload builders
+  routes/recommendation.js          — POST /api/recommendation/regenerate
   scripts/mock-callback-server.js   — local mock receiver for the Gen 2 callback
   routes/signal.js, health.js
   data/

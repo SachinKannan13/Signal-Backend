@@ -34,11 +34,31 @@ class RecommendationEngine {
    * @returns {boolean}
    */
   validateRecommendation(text) {
+    return RecommendationEngine.isValidText(text);
+  }
+
+  /**
+   * Static twin of validateRecommendation() so stages that were built without
+   * an engine instance (tests, the regenerate job) can share the exact rule.
+   * Invalid = not a string / empty / leaked JSON / one of the fallback strings
+   * (a fallback must never be treated as a real recommendation) / fewer than 3 words.
+   * @param {*} text
+   * @returns {boolean}
+   */
+  static isValidText(text) {
     if (typeof text !== 'string') return false;
     const trimmed = text.trim();
     if (!trimmed) return false;
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) return false;
+    if (RecommendationEngine.isFallbackText(trimmed)) return false;
+    if (trimmed.split(/\s+/).filter(Boolean).length < 3) return false;
     return true;
+  }
+
+  /** True when `text` is exactly one of the RecommendationFallback strings. */
+  static isFallbackText(text) {
+    const t = String(text ?? '').trim().toLowerCase();
+    return Object.values(RecommendationFallback).some((f) => f.toLowerCase() === t);
   }
 
   /**

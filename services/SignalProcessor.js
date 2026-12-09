@@ -9,15 +9,21 @@
 // engine/ via the factory — see factory/SignalBackendFactory.js.
 //
 // signal_backend never writes to a database and never creates a table — it
-// reads (via feedbackRepository / userTaskLookupRepository, both read-only)
-// and computes. Every write (the feedback row, the recommendation row) is
-// done by aspire_backend. Gen 2's whole job is: compute the recommendation,
+// reads (via feedbackRepository / userTaskLookupRepository / aiContextRepository,
+// all read-only) and computes. Every write (the feedback row, the recommendation
+// row) is done by aspire_backend. Gen 2's whole job is: compute the recommendation,
 // then deliver it via the callback in services/aspireCallback.js — there is
 // no local "pending" row to track that, the callback attempt itself is the
 // only state.
 const { HabitUpdate } = require('../engine/domain/entities/HabitUpdate');
 const { Stopwatch } = require('../engine/infrastructure/Stopwatch');
+const {
+  domainContextEnabled, aiContextEnabled, trajectoryEnabled, deterministicScoringEnabled,
+  CONTEXT_LOOKUP_TIMEOUT_MS,
+} = require('../engine/config/featureFlags');
+const { normaliseDesignation } = require('../engine/providers/shared/domainContext');
 const { deliverRecommendationCallback } = require('./aspireCallback');
+const { buildCallbackPayload } = require('./details');
 
 /** Thrown when a signal references a userId/taskId that doesn't exist. */
 class NotFoundError extends Error {
@@ -28,10 +34,12 @@ class NotFoundError extends Error {
   }
 }
 
+
 class SignalProcessor {
   #pipeline;
   #userTaskLookupRepository;
   #feedbackRepository;
+  #aiContextRepository;
   #logger;
   #callbackUrl;
   #callbackApiKey;
@@ -41,6 +49,7 @@ class SignalProcessor {
     pipeline,
     userTaskLookupRepository,
     feedbackRepository,
+    aiContextRepository = null,
     logger,
     callbackUrl,
     callbackApiKey,
@@ -49,10 +58,90 @@ class SignalProcessor {
     this.#pipeline = pipeline;
     this.#userTaskLookupRepository = userTaskLookupRepository;
     this.#feedbackRepository = feedbackRepository;
+    this.#aiContextRepository = aiContextRepository;
     this.#logger = logger;
     this.#callbackUrl = callbackUrl;
     this.#callbackApiKey = callbackApiKey;
     this.#deliverCallback = deliverCallback;
+  }
+
+  /**
+   * Optional enrichment: never throws, never waits longer than the soft budget.
+   * A slow or failing lookup just means "no extra context" (prompt unchanged).
+   */
+  async #soft(promise, label, fallback = null) {
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve(promise),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), CONTEXT_LOOKUP_TIMEOUT_MS); }),
+      ]);
+    } catch (error) {
+      this.#logger.warn(`Optional context lookup failed (${label}) — continuing without it`, { error: error.message });
+      return fallback;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * F1 / P2 / P3: builds the DOMAIN CONTEXT object for the prompts, or null when the
+   * flag is off or nothing useful is known (=> prompts stay byte-identical to before).
+   */
+  async #buildDomainContext({ task, user, programId, updateCount, userId }) {
+    if (!domainContextEnabled()) return null;
+
+    const effectiveProgramId = task.programId ?? programId ?? null;
+    const base = {
+      programName: task.programName ?? null,
+      programDescription: task.programDescription ?? null,
+      designation: normaliseDesignation(user.designation),
+    };
+
+    let aiContext = null;
+    if (aiContextEnabled() && this.#aiContextRepository) {
+      aiContext = await this.#soft(
+        this.#aiContextRepository.getAiContext({ programId: effectiveProgramId, customerId: user.customerId ?? null }),
+        'hab_aicontexts'
+      );
+    }
+
+    // goodExample is only worth the prompt space for a first update on this task, or
+    // when the participant is struggling with it (needs the coaching profile).
+    let includeExample = Number(updateCount) === 1;
+    if (aiContext?.goodExample && !includeExample && trajectoryEnabled() && this.#aiContextRepository) {
+      const profile = await this.#soft(
+        this.#aiContextRepository.getCoachingProfile(userId, effectiveProgramId), 'coaching profile'
+      );
+      includeExample = SignalProcessor.isStruggling(profile);
+    }
+
+    const hasAnything = base.programName || base.programDescription || base.designation || aiContext;
+    return hasAnything ? { ...base, aiContext, includeExample } : null;
+  }
+
+  /** A participant is "struggling" with a task when their recent average is low or falling. */
+  static isStruggling(profile) {
+    if (!profile) return false;
+    const avg = profile.avgScoreRecent;
+    const trend = profile.scoreTrend;
+    return (avg !== null && avg !== undefined && avg < 5) || (trend !== null && trend !== undefined && trend <= -1);
+  }
+
+  /**
+   * F2: history + profile for Gen 2 (background job — adds nothing to Gen 1 latency).
+   * Returns null when the flag is off. Every part is tolerant: missing => omitted.
+   */
+  async #loadTrajectory({ userId, taskId, programId, beforeUpdateCount = null }) {
+    if (!trajectoryEnabled()) return undefined;   // undefined => stage leaves context untouched
+    const [recentUpdates, recentRecommendations, profile] = await Promise.all([
+      this.#soft(this.#feedbackRepository.getRecentUpdates(userId, { taskId, beforeUpdateCount }), 'recent updates', []),
+      this.#soft(this.#feedbackRepository.getRecentRecommendations(userId, { taskId, beforeUpdateCount }), 'recent recommendations', []),
+      this.#aiContextRepository
+        ? this.#soft(this.#aiContextRepository.getCoachingProfile(userId, programId), 'coaching profile')
+        : null,
+    ]);
+    return { recentUpdates: recentUpdates ?? [], recentRecommendations: recentRecommendations ?? [], profile: profile ?? null };
   }
 
   /**
@@ -63,13 +152,14 @@ class SignalProcessor {
    * response comes back, which is what the NEXT signal for this user+task
    * will read as history.
    *
-   * @param {{ userId: number, taskId: number, textUpdate: string, programId?: number|string }} input
+   * @param {{ userId: number, taskId: number, textUpdate: string,
+   *           programId?: number|string, taskUploadId?: number|string|null }} input
    * @returns {Promise<object>} everything the route needs to respond AND to
    *   later kick off the background recommendation job.
    * @throws {NotFoundError} when the user or task doesn't exist
    * @throws {ValidationError} when the resolved HabitUpdate fails validation
    */
-  async processSignal({ userId, taskId, textUpdate, programId = null }) {
+  async processSignal({ userId, taskId, textUpdate, programId = null, taskUploadId = null }) {
     const sw = new Stopwatch();
 
     // Branch A used to be two SEQUENTIAL cross-region queries (user, then
@@ -93,14 +183,25 @@ class SignalProcessor {
       return task;
     })();
 
+    // History is keyed by program + task NAME (resolved in SQL from taskId) and counts
+    // status='ok' rows only — see FeedbackRepository#getHistoryForUserTask.
     const branchC = (async () => {
       const result = await this.#feedbackRepository.getHistoryForUserTask(userId, taskId, { programId });
       sw.mark('branchC');
       return result;
     })();
 
-    const [{ user, companyName }, task, { updateCount, previous }] = await Promise.all([branchA, branchB, branchC]);
+    // F5 exact-repeat check needs this user's earlier texts; only fetched behind the flag.
+    const branchD = deterministicScoringEnabled()
+      ? this.#soft(this.#feedbackRepository.getPriorTextHashes(userId, { taskId }), 'prior text hashes', null)
+      : Promise.resolve(null);
+
+    const [{ user, companyName }, task, { updateCount, previous }, priorTextHashes] =
+      await Promise.all([branchA, branchB, branchC, branchD]);
     sw.mark('dbPhase');
+
+    const domainContext = await this.#buildDomainContext({ task, user, programId, updateCount, userId });
+    sw.mark('contextPhase');
 
     const habitUpdate = new HabitUpdate({
       name: user.name,
@@ -115,7 +216,9 @@ class SignalProcessor {
     const createdAt = new Date().toISOString();
 
     // GEN 1 — blocking, this is what the caller waits for.
-    const gen1 = await this.#pipeline.processInteractiveFeedback(habitUpdate, { previous });
+    const gen1 = await this.#pipeline.processInteractiveFeedback(habitUpdate, {
+      previous, domainContext, updateCount, priorTextHashes,
+    });
     sw.mark('gen1Pipeline');
 
     // A feedbackId for THIS response is generated here purely so aspire can
@@ -124,7 +227,8 @@ class SignalProcessor {
     const feedbackId = `${userId}:${taskId}:${updateCount}:${Date.now()}`;
 
     return {
-      feedbackId, userId, taskId, programId, updateCount, gen1, habitUpdate, createdAt,
+      feedbackId, userId, taskId, programId, taskUploadId, updateCount, gen1, habitUpdate, createdAt,
+      taskProgramId: task.programId ?? null,
       // branchA/B/C run concurrently — their true individual durations are in
       // `branches` (elapsed-since-start each). `phases` gives the sequential
       // view (dbPhase = slowest of A/B/C, gen1Pipeline = the AI call + scoring,
@@ -135,38 +239,165 @@ class SignalProcessor {
   }
 
   /**
-   * GENERATION 2 — fire-and-forget from the route's perspective (the route
-   * wraps this in Vercel's waitUntil() so the invocation stays alive until
-   * it resolves — see routes/signal.js). NEVER throws — wrapped in
-   * try/catch, exactly like the previous file-based version was.
+   * GENERATION 2 — fire-and-forget from the route's perspective. NEVER throws —
+   * wrapped in try/catch, exactly like the previous file-based version was.
    *
    * On completion, delivers the result to aspire via the callback — the
    * ONLY delivery path (no pull/GET fallback, see services/aspireCallback.js).
    *
+   * An invalid / empty / fallback recommendation is delivered as status 'failed'
+   * with NO text (CONTRACT.md section 3) — never as 'ready'.
+   *
    * @param {object} gen1Outcome - return value of processSignal()
    */
-  async runBackgroundRecommendation({ feedbackId, habitUpdate, gen1 }) {
-    let recommendation;
-    let failed;
+  async runBackgroundRecommendation({ feedbackId, taskUploadId = null, userId, taskId, taskProgramId = null, programId = null, updateCount = null, habitUpdate, gen1 }) {
+    let result;
     try {
-      const result = await this.#pipeline.processInteractiveRecommendation(habitUpdate, gen1);
-      recommendation = result.recommendation;
-      failed = result.failed;
+      const trajectory = await this.#loadTrajectory({
+        userId, taskId, programId: taskProgramId ?? programId,
+      });
+      result = await this.#pipeline.processInteractiveRecommendation(habitUpdate, gen1, { trajectory });
     } catch (error) {
       this.#logger.error('Background recommendation job crashed', error, { feedbackId });
-      recommendation = 'Recommendation could not be generated - please try again later.';
-      failed = true;
+      result = { recommendation: '', failed: true, failureReason: 'job_crashed', attempts: 0, latencyMs: 0, recFocus: null };
     }
 
-    const payload = failed
-      ? { feedbackId, status: 'failed' }
-      : { feedbackId, recommendation, status: 'ready' };
+    await this.#deliver({ feedbackId, taskUploadId, result });
+  }
 
-    await this.#deliverCallback(payload, {
+  async #deliver({ feedbackId, taskUploadId, result }) {
+    const payload = buildCallbackPayload({ feedbackId, taskUploadId, result });
+    if (payload.status === 'failed') {
+      this.#logger.warn('Recommendation failed — sending status failed (no text)', {
+        feedbackId, taskUploadId, failureReason: payload.failureReason,
+      });
+    }
+    return this.#deliverCallback(payload, {
       callbackUrl: this.#callbackUrl,
       apiKey: this.#callbackApiKey,
       logger: this.#logger,
     });
+  }
+
+  // ── P4: regenerate ────────────────────────────────────────────────────────
+
+  /**
+   * Resolves everything the regenerate job needs from the DB (read-only) or throws
+   * NotFoundError. Cheap enough to run synchronously before answering 202, so an
+   * unknown upload/feedback gets a real 404.
+   *
+   * @param {{ taskUploadId: number|string }} input
+   * @returns {Promise<object>} a prepared job for runRegeneration()
+   */
+  async prepareRegeneration({ taskUploadId }) {
+    const upload = await this.#userTaskLookupRepository.getUploadForRegeneration(taskUploadId);
+    if (!upload) throw new NotFoundError('taskUpload / feedback row not found');
+    if (upload.text === null || upload.text === undefined) throw new NotFoundError('taskUpload text not found');
+
+    const [userWithCompany, task] = await Promise.all([
+      this.#userTaskLookupRepository.getUserWithCompany(upload.userId),
+      this.#userTaskLookupRepository.getTaskById(upload.taskId),
+    ]);
+    if (!userWithCompany) throw new NotFoundError('user not found');
+    if (!task) throw new NotFoundError('task not found');
+
+    return { taskUploadId, upload, user: userWithCompany, task };
+  }
+
+  /**
+   * Re-runs Gen 2 ONLY for an existing update and delivers the normal callback with
+   * taskUploadId. Idempotent: running it twice just delivers the callback twice
+   * (Aspire only fills a recommendation that is still missing/failed).
+   * NEVER throws.
+   */
+  async runRegeneration({ taskUploadId, upload, user, task }) {
+    const { companyName, ...userRow } = user;
+    // feedbackId = what Aspire stored as signalFeedbackId when the update was first processed;
+    // the callback also carries taskUploadId so Aspire can match either way.
+    const feedbackId = upload.signalFeedbackId || `regen:${taskUploadId}`;
+    let result;
+    try {
+      const habitUpdate = new HabitUpdate({
+        name: userRow.name,
+        userId: String(upload.userId),
+        empId: String(upload.userId),
+        programName: companyName || 'Aspire',
+        taskName: task.taskName,
+        taskDescription: task.taskDescription,
+        textUpdate: upload.text ?? '',
+      });
+
+      const meta = this.#aiContextRepository
+        ? await this.#soft(this.#aiContextRepository.getAiMeta(taskUploadId), 'hab_taskupdateaimeta')
+        : null;
+      const gen1 = SignalProcessor.buildSyntheticGen1(upload, meta);
+
+      const updateCount = Number(upload.updateCount) || null;
+      const domainContext = await this.#buildDomainContext({
+        task, user: userRow, programId: upload.programId ?? null, updateCount, userId: upload.userId,
+      });
+      gen1.context.domainContext = domainContext;
+      gen1.context.updateCount = updateCount;
+      gen1.context.textHash = meta?.textHash ?? null;
+
+      const trajectory = await this.#loadTrajectory({
+        userId: upload.userId, taskId: upload.taskId,
+        programId: task.programId ?? upload.programId ?? null,
+        beforeUpdateCount: updateCount,      // only history BEFORE this update
+      });
+      result = await this.#pipeline.processInteractiveRecommendation(habitUpdate, gen1, { trajectory });
+    } catch (error) {
+      this.#logger.error('Regeneration job crashed', error, { taskUploadId });
+      result = { recommendation: '', failed: true, failureReason: 'job_crashed', attempts: 0, latencyMs: 0, recFocus: null };
+    }
+    return this.#deliver({ feedbackId, taskUploadId, result });
+  }
+
+  /**
+   * Rebuilds the pipeline context Gen 2 reads, from the stored feedback row (+ the
+   * hab_taskupdateaimeta row when Aspire has one). Without a meta row the pillars/flags
+   * are approximated from the stored UVS/EQS (documented in README).
+   */
+  static buildSyntheticGen1(upload, meta) {
+    const uvs = Number(upload.uvs) || 0;
+    const eqs = Number(upload.eqs) || 0;
+    const evaluationFailed = String(upload.feedbackStatus ?? '').toLowerCase() !== 'ok';
+    const num = (v, d) => (v === null || v === undefined ? d : Number(v));
+
+    const raw = meta
+      ? {
+          relevance: num(meta.relevance, 0), specificity: num(meta.specificity, 0),
+          authenticity: num(meta.authenticity, 0), structure: num(meta.structure, 0),
+          action: num(meta.actionFlag, 0), process: num(meta.processFlag, 0), outcome: num(meta.outcomeFlag, 0),
+        }
+      : {
+          relevance: uvs / 4, specificity: uvs / 4, authenticity: uvs / 4, structure: uvs / 4,
+          action: eqs >= 1 ? 1 : 0, process: eqs >= 2 ? 1 : 0, outcome: eqs >= 3 ? 1 : 0,
+        };
+
+    return {
+      shortCircuit: false,
+      evaluationFailed,
+      uvs,
+      eqs,
+      score: Number(upload.score) || 0,
+      validityLabel: upload.validityLabel ?? '',
+      feedback: upload.feedback ?? '',
+      reflectedPrevFeedback: upload.reflectedPrevFeedback ?? 'na',
+      rawEvaluation: raw,
+      context: {
+        evaluationFailed,
+        rawEvaluation: raw,
+        uvScore: { value: uvs, validityLabel: upload.validityLabel ?? '' },
+        eqScore: { value: eqs },
+        feedback: upload.feedback ?? '',
+        repetitionResult: { flag: meta?.repetitionFlag ?? 'NONE' },
+        priorAdvice: null,
+        skipRateLimit: true,
+        recommendationFailed: false,
+        recommendationError: null,
+      },
+    };
   }
 }
 

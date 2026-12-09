@@ -2,6 +2,43 @@
 
 'use strict';
 
+const { buildDomainBlock, DOMAIN_RULE } = require('./domainContext');
+const { domainContextEnabled, aiContextEnabled, deterministicScoringEnabled } = require('../../config/featureFlags');
+
+/**
+ * PROMPT_VERSION — bump whenever any Gen 1 / Gen 2 prompt text changes so scores
+ * stored in hab_taskupdateaimeta can be compared across prompt revisions.
+ * getPromptVersion() appends short tags for the prompt features currently switched on.
+ */
+const PROMPT_VERSION = 'sig-2026.12.1';
+
+function getPromptVersion() {
+  const tags = [];
+  if (domainContextEnabled()) tags.push('dc');
+  if (domainContextEnabled() && aiContextEnabled()) tags.push('ac');
+  if (deterministicScoringEnabled()) tags.push('det');
+  return tags.length ? `${PROMPT_VERSION}+${tags.join('+')}` : PROMPT_VERSION;
+}
+
+/** Gen 1 calibration rule (F5, DETERMINISTIC_SCORING_ENABLED): appended to the system prompt. */
+const CALIBRATION_RULE = `SCORING CALIBRATION RULE:
+Polish, length and English fluency must NOT raise or lower any score. Informal, short or non-native
+English that clearly shows the participant personally did the task scores exactly the same as a polished
+version of the same facts. Score only the facts: what was done, how, and what changed. The same facts
+must always receive the same scores.`;
+
+/**
+ * Composes the final Gen 1 system prompt from the static base plus rules that
+ * apply only to this request. With nothing to add, returns `base` unchanged
+ * (so prompt caching and behaviour are identical to before the redesign).
+ */
+function composeSystemPrompt(base, { domainBlock = '', calibration = false } = {}) {
+  const extras = [];
+  if (domainBlock) extras.push(DOMAIN_RULE);
+  if (calibration) extras.push(CALIBRATION_RULE);
+  return extras.length ? [base, ...extras].join(String.fromCharCode(10, 10)) : base;
+}
+
 /**
  * evaluationPrompt — the ONE place that knows how to turn a HabitUpdate into
  * the Gen 1 evaluation prompt, and how to turn a model's JSON reply back into
@@ -33,11 +70,14 @@
 function buildEvaluationUserPrompt(habitUpdate, {
   previousUpdate = '', previousFeedback = '',
   previousTaskName = '', previousTaskDescription = '',
+  domainContext = null,
 } = {}) {
   const payload = habitUpdate.toPromptPayload();
+  const domainBlock = buildDomainBlock(domainContext);
   const lines = [
     `PARTICIPANT NAME: ${payload.name}`,
     `PROGRAM: ${payload.programName}`,
+    ...(domainBlock ? [domainBlock] : []),
     `TASK NAME: ${payload.taskName}`,
     `TASK DESCRIPTION: ${payload.taskDescription}`,
     `HABIT UPDATE SUBMITTED:`,
@@ -109,7 +149,11 @@ function normalizeEvaluationResponse(payload, tokenUsage = 0, meta = {}) {
     servedBy:       meta.servedBy ?? null,
     cachedTokens:   Number(meta.cachedTokens) || 0,
     promptTokens:   meta.promptTokens == null ? null : Number(meta.promptTokens),
+    model:          meta.model ?? null,
   };
 }
 
-module.exports = { buildEvaluationUserPrompt, normalizeEvaluationResponse, normalizeReflection };
+module.exports = {
+  buildEvaluationUserPrompt, normalizeEvaluationResponse, normalizeReflection,
+  composeSystemPrompt, buildDomainBlock, PROMPT_VERSION, getPromptVersion, CALIBRATION_RULE,
+};

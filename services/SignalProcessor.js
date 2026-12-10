@@ -21,6 +21,7 @@ const {
   domainContextEnabled, aiContextEnabled, trajectoryEnabled, deterministicScoringEnabled,
   CONTEXT_LOOKUP_TIMEOUT_MS,
 } = require('../engine/config/featureFlags');
+const coaching = require('../engine/services/coaching');
 const { normaliseDesignation } = require('../engine/providers/shared/domainContext');
 const { deliverRecommendationCallback } = require('./aspireCallback');
 const { buildCallbackPayload } = require('./details');
@@ -129,19 +130,20 @@ class SignalProcessor {
   }
 
   /**
-   * F2: history + profile for Gen 2 (background job — adds nothing to Gen 1 latency).
-   * Returns null when the flag is off. Every part is tolerant: missing => omitted.
+   * What Gen 2 needs besides the update itself: recent updates and cards for this ACT, the stored
+   * ACT state, and (for a new ACT) the employee's level elsewhere. Background job only, so it adds
+   * nothing to Gen 1 latency. Every part is tolerant: missing => omitted.
    */
-  async #loadTrajectory({ userId, taskId, programId, beforeUpdateCount = null }) {
-    if (!trajectoryEnabled()) return undefined;   // undefined => stage leaves context untouched
-    const [recentUpdates, recentRecommendations, profile] = await Promise.all([
-      this.#soft(this.#feedbackRepository.getRecentUpdates(userId, { taskId, beforeUpdateCount }), 'recent updates', []),
-      this.#soft(this.#feedbackRepository.getRecentRecommendations(userId, { taskId, beforeUpdateCount }), 'recent recommendations', []),
-      this.#aiContextRepository
-        ? this.#soft(this.#aiContextRepository.getCoachingProfile(userId, programId), 'coaching profile')
-        : null,
+  async #loadCoaching({ userId, taskId, programId, task, beforeUpdateCount = null }) {
+    const repo = this.#aiContextRepository;
+    const [history, stored] = await Promise.all([
+      trajectoryEnabled()
+        ? this.#soft(this.#feedbackRepository.getCoachingHistory(userId, { taskId, beforeUpdateCount }), 'coaching history', [])
+        : [],
+      repo ? this.#soft(repo.getActState(userId, programId, coaching.actKey(task.taskName, task.taskDescription)), 'act state') : null,
     ]);
-    return { recentUpdates: recentUpdates ?? [], recentRecommendations: recentRecommendations ?? [], profile: profile ?? null };
+    const otherLevel = !stored && repo ? await this.#soft(repo.getLatestLevel(userId), 'latest level') : null;
+    return { history: history ?? [], stored: stored ?? null, otherLevel };
   }
 
   /**
@@ -200,7 +202,14 @@ class SignalProcessor {
       await Promise.all([branchA, branchB, branchC, branchD]);
     sw.mark('dbPhase');
 
-    const domainContext = await this.#buildDomainContext({ task, user, programId, updateCount, userId });
+    // Gen 1 only needs the wording level and what the employee already said they cannot get.
+    const [domainContext, actState] = await Promise.all([
+      this.#buildDomainContext({ task, user, programId, updateCount, userId }),
+      this.#aiContextRepository
+        ? this.#soft(this.#aiContextRepository.getActState(
+          userId, task.programId ?? programId ?? null, coaching.actKey(task.taskName, task.taskDescription)), 'act state')
+        : null,
+    ]);
     sw.mark('contextPhase');
 
     const habitUpdate = new HabitUpdate({
@@ -218,6 +227,10 @@ class SignalProcessor {
     // GEN 1 — blocking, this is what the caller waits for.
     const gen1 = await this.#pipeline.processInteractiveFeedback(habitUpdate, {
       previous, domainContext, updateCount, priorTextHashes,
+      // `turn` rotates what the note focuses on; a first update has nothing to vary from.
+      coachingNote: previous || actState
+        ? { level: 'normal', ...(actState ? coaching.feedbackNote(actState) : null), turn: updateCount }
+        : null,
     });
     sw.mark('gen1Pipeline');
 
@@ -229,6 +242,7 @@ class SignalProcessor {
     return {
       feedbackId, userId, taskId, programId, taskUploadId, updateCount, gen1, habitUpdate, createdAt,
       taskProgramId: task.programId ?? null,
+      task: { taskName: task.taskName, taskDescription: task.taskDescription },
       // branchA/B/C run concurrently — their true individual durations are in
       // `branches` (elapsed-since-start each). `phases` gives the sequential
       // view (dbPhase = slowest of A/B/C, gen1Pipeline = the AI call + scoring,
@@ -250,13 +264,16 @@ class SignalProcessor {
    *
    * @param {object} gen1Outcome - return value of processSignal()
    */
-  async runBackgroundRecommendation({ feedbackId, taskUploadId = null, userId, taskId, taskProgramId = null, programId = null, updateCount = null, habitUpdate, gen1 }) {
+  async runBackgroundRecommendation({ feedbackId, taskUploadId = null, userId, taskId, taskProgramId = null, programId = null, updateCount = null, habitUpdate, gen1, task = null }) {
     let result;
     try {
-      const trajectory = await this.#loadTrajectory({
-        userId, taskId, programId: taskProgramId ?? programId,
+      const act = task ?? { taskName: habitUpdate.taskName, taskDescription: habitUpdate.taskDescription };
+      const coachingInput = await this.#loadCoaching({
+        userId, taskId, programId: taskProgramId ?? programId, task: act,
       });
-      result = await this.#pipeline.processInteractiveRecommendation(habitUpdate, gen1, { trajectory });
+      if (gen1.context) gen1.context.updateCount = updateCount;
+      result = await this.#pipeline.processInteractiveRecommendation(habitUpdate, gen1, { coachingInput });
+      result.act = { key: coaching.actKey(act.taskName, act.taskDescription), taskName: act.taskName, programId: taskProgramId ?? programId };
     } catch (error) {
       this.#logger.error('Background recommendation job crashed', error, { feedbackId });
       result = { recommendation: '', failed: true, failureReason: 'job_crashed', attempts: 0, latencyMs: 0, recFocus: null };
@@ -340,12 +357,13 @@ class SignalProcessor {
       gen1.context.updateCount = updateCount;
       gen1.context.textHash = meta?.textHash ?? null;
 
-      const trajectory = await this.#loadTrajectory({
-        userId: upload.userId, taskId: upload.taskId,
+      const coachingInput = await this.#loadCoaching({
+        userId: upload.userId, taskId: upload.taskId, task,
         programId: task.programId ?? upload.programId ?? null,
         beforeUpdateCount: updateCount,      // only history BEFORE this update
       });
-      result = await this.#pipeline.processInteractiveRecommendation(habitUpdate, gen1, { trajectory });
+      result = await this.#pipeline.processInteractiveRecommendation(habitUpdate, gen1, { coachingInput });
+      result.act = { key: coaching.actKey(task.taskName, task.taskDescription), taskName: task.taskName, programId: task.programId ?? upload.programId ?? null };
     } catch (error) {
       this.#logger.error('Regeneration job crashed', error, { taskUploadId });
       result = { recommendation: '', failed: true, failureReason: 'job_crashed', attempts: 0, latencyMs: 0, recFocus: null };
@@ -389,6 +407,7 @@ class SignalProcessor {
         evaluationFailed,
         rawEvaluation: raw,
         uvScore: { value: uvs, validityLabel: upload.validityLabel ?? '' },
+        finalScore: { value: Number(upload.score) || 0 },
         eqScore: { value: eqs },
         feedback: upload.feedback ?? '',
         repetitionResult: { flag: meta?.repetitionFlag ?? 'NONE' },

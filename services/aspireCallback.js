@@ -23,7 +23,7 @@ function sanitizePayload(payload) {
     const { recommendation, ...rest } = payload; // eslint-disable-line no-unused-vars
     return { ...rest, status: 'failed', failureReason: rest.failureReason ?? 'invalid_output' };
   }
-  if (payload?.status === 'failed' && 'recommendation' in payload) {
+  if ((payload?.status === 'failed' || payload?.status === 'none') && 'recommendation' in payload) {
     const { recommendation, ...rest } = payload; // eslint-disable-line no-unused-vars
     return rest;
   }
@@ -31,7 +31,7 @@ function sanitizePayload(payload) {
 }
 
 /**
- * @param {{ feedbackId: string, recommendation?: string, status: 'ready'|'failed',
+ * @param {{ feedbackId: string, recommendation?: string, status: 'ready'|'failed'|'none',
  *           taskUploadId?: number|string, recFocus?: string, recAttempts?: number,
  *           recLatencyMs?: number, failureReason?: string }} payload
  * @param {{

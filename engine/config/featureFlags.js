@@ -7,7 +7,7 @@
 //
 //   domain context      program name/description + designation in both prompts
 //   aicontexts          hab_aicontexts rows enrich the domain context (missing table = no data)
-//   trajectory          last 3 updates/recommendations + coaching profile fed to Gen 2
+//   trajectory          recent updates, cards and ACT state fed to Gen 2 (see services/coaching.js)
 //   deterministic       temperature 0 + fixed seed, calibration rule, exact-repeat detection
 //   repeat cap          an exact repeat of an earlier update is flagged REPEAT and capped
 //

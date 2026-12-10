@@ -18,6 +18,7 @@ const SAME_TASK_JOIN =
 const SAME_TASK_WHERE = `cur.id = ?`;
 
 const EXCERPT_CHARS = 200;
+const HISTORY_CHARS = 1500;   // long enough to keep what the employee says they cannot get
 function excerpt(text, max = EXCERPT_CHARS) {
   const t = String(text ?? '').replace(/\s+/g, ' ').trim();
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
@@ -195,10 +196,10 @@ class FeedbackRepository {
     };
   }
 
-  // ── P3: trajectory context (read-only, every method tolerant of missing schema) ──
+  // ── Coaching history (read-only, tolerant of missing schema) ───────────────
 
   /** Shared WHERE for "this user's ok updates of this program+task name". */
-  #trajectoryScope(userId, taskId, beforeUpdateCount) {
+  #scope(userId, taskId, beforeUpdateCount) {
     let where = `f.userId = ? AND f.status = 'ok' AND ${SAME_TASK_WHERE}`;
     const params = [userId, taskId];
     if (beforeUpdateCount !== null && beforeUpdateCount !== undefined) {
@@ -209,70 +210,55 @@ class FeedbackRepository {
   }
 
   /**
-   * Last 3 successful updates (short excerpts) with their score and whether they
-   * acted on the previous feedback. Newest first. [] when unknown / on schema errors.
-   *
-   * @param {number} userId
-   * @param {{ taskId: number|string, beforeUpdateCount?: number|null }} scope
-   * @returns {Promise<Array<{ excerpt: string, score: number|null, reflectedPrevFeedback: string|null }>>}
+   * The last 5 ok updates of this ACT, newest first, with what was decided about each and the card the
+   * employee got (and whether they tapped "Got it"). [] when unknown / on schema errors.
+   * Without the new hab_taskupdateaimeta columns it falls back to updates + cards only.
    */
-  async getRecentUpdates(userId, { taskId, beforeUpdateCount = null } = {}) {
+  async getCoachingHistory(userId, { taskId, beforeUpdateCount = null } = {}) {
     if (!this.#pool.isEnabled() || taskId === null || taskId === undefined) return [];
-    const { where, params } = this.#trajectoryScope(userId, taskId, beforeUpdateCount);
-    try {
-      const rows = await this.#pool.execute(
-        `SELECT tu.text AS text, f.score AS score, f.reflectedPrevFeedback AS reflectedPrevFeedback
-           FROM taskUpdateFeedbacks f
-           JOIN tasks t ON t.id = f.taskId
-           ${SAME_TASK_JOIN}
-           LEFT JOIN TaskUploadModels tu ON tu.id = f.taskUploadId
-          WHERE ${where}
-          ORDER BY f.updateCount DESC, f.createdAt DESC
-          LIMIT 3`,
-        params
-      );
-      return (rows ?? [])
-        .map((r) => ({
-          excerpt: excerpt(r.text),
-          score: r.score === null || r.score === undefined ? null : Number(r.score),
-          reflectedPrevFeedback: r.reflectedPrevFeedback ?? null,
-        }))
-        .filter((r) => r.excerpt);
-    } catch (error) {
-      if (!SCHEMA_ERRORS.has(error?.code)) throw error;
-      this.#warnOnce('trajectory.updates', `recent-updates query not readable (${error.code}) — continuing without it`, { code: error.code });
-      return [];
-    }
-  }
+    const { where, params } = this.#scope(userId, taskId, beforeUpdateCount);
+    const query = (withMeta) =>
+      `SELECT f.id AS feedbackId, tu.text AS text, f.score AS score, f.validityLabel AS validityLabel,
+              f.createdAt AS createdAt, r.recommendation AS cardText, r.seenAt AS seenAt${withMeta ? `,
+              m.repetitionFlag AS repetitionFlag, m.actComplete AS actComplete, m.recDecision AS decision,
+              m.recTopic AS topic, m.recLevel AS level, m.actedOnLastAdvice AS actedOnLastAdvice` : ''}
+         FROM taskUpdateFeedbacks f
+         JOIN tasks t ON t.id = f.taskId
+         ${SAME_TASK_JOIN}
+         LEFT JOIN TaskUploadModels tu ON tu.id = f.taskUploadId
+         LEFT JOIN taskUpdateRecommendations r ON r.taskUpdateFeedbackId = f.id AND r.status = 'ready'${withMeta ? `
+         LEFT JOIN hab_taskupdateaimeta m ON m.taskUploadId = f.taskUploadId` : ''}
+        WHERE ${where}
+        ORDER BY f.updateCount DESC, f.createdAt DESC
+        LIMIT 8`;
 
-  /**
-   * Last 3 delivered (status 'ready') recommendations for this user + program/task name
-   * (the task is given by taskId; same-name tasks of the same program count as one).
-   * Newest first. [] when unknown / on schema errors.
-   *
-   * @returns {Promise<string[]>}
-   */
-  async getRecentRecommendations(userId, { taskId, beforeUpdateCount = null } = {}) {
-    if (!this.#pool.isEnabled() || taskId === null || taskId === undefined) return [];
-    const { where, params } = this.#trajectoryScope(userId, taskId, beforeUpdateCount);
-    try {
-      const rows = await this.#pool.execute(
-        `SELECT r.recommendation AS recommendation
-           FROM taskUpdateRecommendations r
-           JOIN taskUpdateFeedbacks f ON f.id = r.taskUpdateFeedbackId
-           JOIN tasks t ON t.id = f.taskId
-           ${SAME_TASK_JOIN}
-          WHERE ${where} AND r.status = 'ready' AND r.recommendation IS NOT NULL
-          ORDER BY r.id DESC
-          LIMIT 3`,
-        params
-      );
-      return (rows ?? []).map((r) => excerpt(r.recommendation, 300)).filter(Boolean);
-    } catch (error) {
-      if (!SCHEMA_ERRORS.has(error?.code)) throw error;
-      this.#warnOnce('trajectory.recs', `recent-recommendations query not readable (${error.code}) — continuing without it`, { code: error.code });
-      return [];
+    for (const withMeta of [true, false]) {
+      try {
+        const rows = await this.#pool.execute(query(withMeta), params);
+        const seenIds = new Set();
+        return (rows ?? [])
+          .filter((r) => !seenIds.has(r.feedbackId) && seenIds.add(r.feedbackId))
+          .slice(0, 5)
+          .map((r) => ({
+            text: excerpt(r.text, HISTORY_CHARS),
+            score: r.score === null || r.score === undefined ? null : Number(r.score),
+            validityLabel: r.validityLabel ?? null,
+            createdAt: r.createdAt ?? null,
+            cardText: r.cardText ? excerpt(r.cardText, 300) : '',
+            seen: Boolean(r.seenAt),
+            repetitionFlag: r.repetitionFlag ?? null,
+            actComplete: r.actComplete ?? null,
+            decision: r.decision ?? null,
+            topic: r.topic ?? null,
+            level: r.level ?? null,
+            actedOnLastAdvice: r.actedOnLastAdvice ?? null,
+          }));
+      } catch (error) {
+        if (!SCHEMA_ERRORS.has(error?.code)) throw error;
+        this.#warnOnce(`coaching.history.${withMeta}`, `coaching history query not readable (${error.code})`, { code: error.code });
+      }
     }
+    return [];
   }
 
   /**
@@ -284,7 +270,7 @@ class FeedbackRepository {
   async getPriorTextHashes(userId, { taskId } = {}) {
     const hashes = new Set();
     if (!this.#pool.isEnabled() || taskId === null || taskId === undefined) return hashes;
-    const { where, params } = this.#trajectoryScope(userId, taskId, null);
+    const { where, params } = this.#scope(userId, taskId, null);
     try {
       const rows = await this.#pool.execute(
         `SELECT tu.text AS text

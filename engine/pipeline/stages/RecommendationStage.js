@@ -54,6 +54,12 @@ class RecommendationStage extends BaseStage {
       return context;
     }
 
+    // Nothing worth saying about this update: a valid outcome, not a failure.
+    if (context.noCard) {
+      context.recommendation = '';
+      return context;
+    }
+
     const raw = context.rawRecommendation?.recommendation;
 
     if (this.#recommendationEngine.validateRecommendation(raw)) {

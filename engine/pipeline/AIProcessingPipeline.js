@@ -145,7 +145,7 @@ class AIProcessingPipeline {
    *                            (needed later by the recommendation job)
    */
   async processInteractiveFeedback(habitUpdate, {
-    previous = null, domainContext = null, updateCount = null, priorTextHashes = null,
+    previous = null, domainContext = null, updateCount = null, priorTextHashes = null, coachingNote = null,
   } = {}) {
     const startedAt = Date.now();
     const hash = textHash(habitUpdate.textUpdate);
@@ -172,6 +172,7 @@ class AIProcessingPipeline {
         previousTaskName:        previous?.taskName         ?? '',
         previousTaskDescription: previous?.taskDescription  ?? '',
         domainContext,
+        ...(coachingNote ? { coachingNote } : {}),
       },
       rawEvaluation: null,
       evaluationFailed: false,
@@ -309,7 +310,7 @@ class AIProcessingPipeline {
    *
    * @param {HabitUpdate} habitUpdate
    * @param {object}      gen1Result - return value of processInteractiveFeedback
-   * @param {object}      [extra]    - { trajectory } context for Gen 2 (flag-guarded upstream)
+   * @param {object}      [extra]    - { coachingInput } history + stored state for Gen 2
    * @returns {Promise<{ recommendation: string, failed: boolean, failureReason: string|null,
    *                     attempts: number, latencyMs: number, recFocus: string|null }>}
    */
@@ -333,13 +334,22 @@ class AIProcessingPipeline {
         return failedResult('evaluation_failed');
       }
 
-      if (extra.trajectory !== undefined) context.trajectory = extra.trajectory;
+      if (extra.coachingInput !== undefined) context.coachingInput = extra.coachingInput;
 
       await this.#recommendationGenerationStage.process(habitUpdate, context);
       await this.#recommendationStage.process(habitUpdate, context);
 
       if (context.recommendationFailed) {
         return failedResult(classifyFailure(context.recommendationError), context);
+      }
+
+      // 'none' is a real outcome: there is nothing worth saying about this update.
+      if (context.noCard) {
+        return {
+          recommendation: '', noCard: true, failed: false, failureReason: null,
+          attempts: context.recAttempts ?? 1, latencyMs: context.recLatencyMs ?? 0,
+          recFocus: context.recFocus ?? null, coaching: context.coachingResult,
+        };
       }
 
       const recommendation = context.recommendation ?? '';
@@ -360,6 +370,7 @@ class AIProcessingPipeline {
         attempts: context.recAttempts ?? 1,
         latencyMs: context.recLatencyMs ?? 0,
         recFocus: context.recFocus ?? null,
+        coaching: context.coachingResult ?? null,
       };
     } catch (error) {
       this.#logger.error('processInteractiveRecommendation failed unexpectedly', error, {

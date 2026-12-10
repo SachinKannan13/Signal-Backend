@@ -146,6 +146,43 @@ class AiContextRepository {
   }
 
   /**
+   * What is already known about this employee on this ACT (written by Aspire after each update):
+   * requirements, reported constraints, state and wording level. null when unknown / not readable.
+   * Not cached: it changes with every update.
+   */
+  async getActState(userId, programId, actKey) {
+    if (!this.#pool.isEnabled() || programId === null || programId === undefined) return null;
+    return this.#actStateQuery(
+      `SELECT requirementsJson, constraintsJson, state, level, needsSupport
+         FROM hab_useractstates
+        WHERE userId = ? AND programId = ? AND actKey = ?
+        LIMIT 1`,
+      [userId, programId, actKey]
+    );
+  }
+
+  /** The employee's most recent wording level on any ACT (a new ACT starts there). */
+  async getLatestLevel(userId) {
+    if (!this.#pool.isEnabled()) return null;
+    const row = await this.#actStateQuery(
+      `SELECT level FROM hab_useractstates WHERE userId = ? ORDER BY lastUpdateAt DESC LIMIT 1`,
+      [userId]
+    );
+    return row?.level ?? null;
+  }
+
+  async #actStateQuery(sql, params) {
+    try {
+      const rows = await this.#pool.execute(sql, params);
+      return rows?.[0] ?? null;
+    } catch (error) {
+      if (!SCHEMA_ERRORS.has(error?.code)) throw error;
+      this.#warnOnce('hab_useractstates', `hab_useractstates not readable (${error.code}) — continuing without ACT state`, { code: error.code });
+      return null;
+    }
+  }
+
+  /**
    * P4 (regenerate): the hab_taskupdateaimeta row Aspire wrote for this upload (pillars, flags,
    * repetitionFlag, textHash), so Gen 2 can be re-run with the real evaluation. null when
    * the table/row is missing — the caller then approximates from the stored UVS/EQS.

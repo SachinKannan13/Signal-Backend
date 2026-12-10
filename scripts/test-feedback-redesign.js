@@ -37,6 +37,7 @@ const { normaliseDesignation } = require('../engine/providers/shared/domainConte
 const { getPromptVersion, PROMPT_VERSION } = require('../engine/providers/shared/evaluationPrompt');
 const { textHash } = require('../engine/services/textHash');
 const { computeRecFocus } = require('../engine/services/recFocus');
+const coaching = require('../engine/services/coaching');
 
 const { UserTaskLookupRepository } = require('../repositories/UserTaskLookupRepository');
 const { FeedbackRepository } = require('../repositories/FeedbackRepository');
@@ -90,6 +91,7 @@ class FakePool {
     this.hab_aicontexts = [];
     this.profiles = [];
     this.aimeta = [];
+    this.actStates = [];                    // hab_useractstates rows
     this.disableDesignation = false;
   }
 
@@ -145,6 +147,22 @@ class FakePool {
         out.programDescription = p?.programDescription ?? null;
       }
       return [out];
+    }
+    if (sql.includes('FROM hab_useractstates')) {
+      const rows = this.actStates.filter((s) => s.userId === params[0]);
+      if (!sql.includes('actKey = ?')) return rows.slice(-1);
+      return rows.filter((s) => s.programId === params[1] && s.actKey === params[2]);
+    }
+    if (sql.includes('AS cardText')) {
+      return this.#filterFeedbacks(sql, params).slice(0, 8).map((f) => {
+        const card = this.recommendations.find((r) => r.taskUpdateFeedbackId === f.id && r.status === 'ready');
+        const m = this.aimeta.find((x) => x.taskUploadId === f.taskUploadId) ?? {};
+        return {
+          feedbackId: f.id, text: this.uploads[f.taskUploadId] ?? null, score: f.score, createdAt: f.createdAt ?? new Date(),
+          cardText: card?.recommendation ?? null, seenAt: card?.seenAt ?? null, repetitionFlag: m.repetitionFlag,
+          actComplete: m.actComplete, decision: m.recDecision, topic: m.recTopic, level: m.recLevel,
+        };
+      });
     }
     if (sql.includes('FROM hab_aicontexts')) {
       const [scopeType, scopeId] = params;
@@ -442,6 +460,7 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
 
       const f2 = fakeLlmFetch(GOOD_REC);
       await new OpenRouterRecommendationProvider(FAKE_CFG, { fetchFn: f2 }).generateRecommendation(hu(), { relevance: 20, eqs: 2, domainContext: dc });
+      // (the name check below is on the Gen 2 request)
       const [sys2, usr2] = [f2.sent[0].messages[0].content, f2.sent[0].messages[1].content];
       assert.ok(usr2.includes('DOMAIN CONTEXT') && sys2.includes('DOMAIN CONTEXT RULE'));
       assert.ok(!usr2.includes('Secret Participant Name'), 'participant name must not be added to Gen 2');
@@ -598,46 +617,34 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
   });
 
   // ═════════════════════════ P3 ═════════════════════════════════════════════
-  await check('P3 TRAJECTORY ON: last 3 ok updates (<=200 chars, score, reflected) + last 3 recs + profile reach Gen 2; failed/other rows excluded', async () => {
-    await withEnv({ TRAJECTORY_CONTEXT_ENABLED: 'true' }, async () => {
-      const { processor, recProvider, pool } = build();
-      const long = 'x'.repeat(500);
-      for (let i = 1; i <= 5; i += 1) {
-        const f = pool.addFeedback({ userId: 1, taskId: 5, updateCount: i, programId: 685, score: i, reflectedPrevFeedback: i % 2 ? 'yes' : 'no' }, i === 5 ? long : `update number ${i}`);
-        pool.recommendations.push({ id: i, taskUpdateFeedbackId: f.id, status: 'ready', recommendation: `REC ${i} text for the participant to follow.` });
-      }
-      const bad = pool.addFeedback({ userId: 1, taskId: 5, updateCount: 6, programId: 685, status: 'failed' }, 'FAILED UPDATE TEXT');
-      pool.recommendations.push({ id: 6, taskUpdateFeedbackId: bad.id, status: 'ready', recommendation: 'REC FROM FAILED ROW' });
-      const f7 = pool.addFeedback({ userId: 1, taskId: 5, updateCount: 7, programId: 685 }, 'update seven');
-      pool.recommendations.push({ id: 7, taskUpdateFeedbackId: f7.id, status: 'pending', recommendation: null });
-      pool.addFeedback({ userId: 2, taskId: 5, updateCount: 1, programId: 685 }, 'OTHER USER');
-      pool.profiles.push({ userId: 1, programId: 685, avgScoreRecent: 4.5, scoreTrend: -1.2, recurringGap: 'outcome', reflectionRate: 0.5 });
+  await check('P3 history: last 5 ok updates (up to 1500 chars) with their cards reach Gen 2 and its prompt; failed/other rows excluded', async () => {
+    const { processor, recProvider, pool } = build();
+    const long = `start ${'x'.repeat(900)} CANNOT-GET-BASELINE`;
+    for (let i = 1; i <= 7; i += 1) {
+      const f = pool.addFeedback({ userId: 1, taskId: 5, updateCount: i, programId: 685, score: i }, i === 7 ? long : `update number ${i}`);
+      pool.recommendations.push({ id: i, taskUpdateFeedbackId: f.id, status: 'ready', recommendation: `CARD ${i} text for the participant.`, seenAt: new Date() });
+    }
+    pool.addFeedback({ userId: 1, taskId: 5, updateCount: 8, programId: 685, status: 'failed' }, 'FAILED UPDATE TEXT');
+    pool.addFeedback({ userId: 2, taskId: 5, updateCount: 1, programId: 685 }, 'OTHER USER');
 
-      const o = await processor.processSignal({ userId: 1, taskId: 5, textUpdate: 'new update today with details.' });
-      await processor.runBackgroundRecommendation(o);
-      const ec = recProvider.getCallLog()[0].evalContext;
-      assert.strictEqual(ec.trajectoryMode, true);
-      assert.strictEqual(ec.trajectory.recentUpdates.length, 3);
-      assert.deepStrictEqual(ec.trajectory.recentUpdates.map((u) => u.excerpt.slice(0, 6)), ['update', 'xxxxxx', 'update']);
-      assert.ok(ec.trajectory.recentUpdates.every((u) => u.excerpt.length <= 200));
-      assert.ok(!JSON.stringify(ec.trajectory).includes('FAILED UPDATE TEXT'));
-      assert.ok(!JSON.stringify(ec.trajectory).includes('OTHER USER'));
-      assert.strictEqual(ec.trajectory.recentRecommendations.length, 3);
-      assert.ok(!JSON.stringify(ec.trajectory).includes('REC FROM FAILED ROW'));
-      assert.ok(ec.trajectory.recentRecommendations[0].startsWith('REC 5'));
-      assert.strictEqual(ec.trajectory.profile.recurringGap, 'outcome');
-      assert.strictEqual(ec.updateCount, 7);   // 6 ok rows... (5 + update seven) => 7th
+    const o = await processor.processSignal({ userId: 1, taskId: 5, textUpdate: 'new update today with details.' });
+    await processor.runBackgroundRecommendation(o);
+    const ec = recProvider.getCallLog()[0].evalContext;
+    assert.strictEqual(ec.coaching.history.length, 5);
+    assert.ok(ec.coaching.history[0].text.includes('CANNOT-GET-BASELINE'), 'long text is not cut at 200 chars');
+    assert.ok(ec.coaching.history[0].seen);
+    const t = JSON.stringify(ec.coaching.history);
+    assert.ok(!t.includes('FAILED UPDATE TEXT') && !t.includes('OTHER USER'));
 
-      const f2 = fakeLlmFetch(GOOD_REC);
-      await new OpenRouterRecommendationProvider(FAKE_CFG, { fetchFn: f2 }).generateRecommendation(hu(), ec);
-      const [sys, usr] = [f2.sent[0].messages[0].content, f2.sent[0].messages[1].content];
-      assert.ok(sys.startsWith('You write the daily improvement RECOMMENDATION') && sys.includes('NEVER reuse the wording'));
-      assert.ok(sys.includes('If UPDATE NUMBER is 1'));
-      assert.ok(usr.includes('PARTICIPANT TRAJECTORY') && usr.includes('do NOT reuse their wording'));
-      assert.ok(usr.includes('COACHING FOCUS (decided for you):'));
-      assert.ok(usr.includes('UPDATE NUMBER FOR THIS TASK: 7'));
-      assert.ok(usr.includes('most frequent gap: outcome'));
-    });
+    const f2 = fakeLlmFetch({ requirements: [] });
+    await new OpenRouterRecommendationProvider(FAKE_CFG, { fetchFn: f2 }).generateRecommendation(hu(), ec);
+    const [sys, usr] = [f2.sent[0].messages[0].content, f2.sent[0].messages[1].content];
+    assert.ok(sys.startsWith('You assess one daily habit update'));
+    assert.ok(usr.includes('ACT TEXT: Explain one coding concept simply.'));
+    assert.ok(usr.includes('LAST CARD SHOWN: CARD 7'));
+    assert.ok(usr.includes('CANNOT-GET-BASELINE'));
+    assert.ok(usr.includes('WORDING LEVEL: normal'));
+    assert.strictEqual(f2.sent[0].temperature, 0);
   });
 
   await check('P3 Gen 2 rule priority is decided in code: relevance 0 -> task behaviour; repeat -> new content; else weakest', () => {
@@ -649,14 +656,6 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
     assert.strictEqual(computeRecFocus({ relevance: 25, specificity: 25, authenticity: 25, structure: 25, action: 1, process: 1, outcome: 1 }, { mode: 'weakest' }), 'specificity');
     // legacy order unchanged when the flag is off
     assert.strictEqual(computeRecFocus({ relevance: 20, specificity: 1, action: 1, process: 0, outcome: 0 }, { mode: 'legacy' }), 'outcome');
-  });
-
-  await check('P3 stock openers vary: a recent recommendation opener is skipped', () => {
-    const seen = new Set();
-    for (let i = 0; i < 12; i += 1) {
-      seen.add(OpenRouterRecommendationProvider.pickAcknowledgment({ relevance: 20, eqs: 3 }, ['Nice work', 'Well done']));
-    }
-    assert.ok(!seen.has('Nice work!') && !seen.has('Well done!'));
   });
 
   await check('P3 deterministic scoring (always on): Gen 1 temperature 0 + seed 42 + calibration rule; promptVersion tagged', async () => {
@@ -702,7 +701,7 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
   await check('P3 flags: hab_usercoachingprofiles / history tables missing => Gen 2 still runs, prompt falls back gracefully', async () => {
     await withEnv({ TRAJECTORY_CONTEXT_ENABLED: 'true' }, async () => {
       const pool = new FakePool();
-      pool.failOn.push({ includes: 'hab_usercoachingprofiles', code: 'ER_NO_SUCH_TABLE' }, { includes: 'taskUpdateRecommendations', code: 'ER_TABLEACCESS_DENIED_ERROR' });
+      pool.failOn.push({ includes: 'hab_usercoachingprofiles', code: 'ER_NO_SUCH_TABLE' }, { includes: 'taskUpdateRecommendations', code: 'ER_TABLEACCESS_DENIED_ERROR' }, { includes: 'hab_useractstates', code: 'ER_NO_SUCH_TABLE' });
       const { processor, callbacks } = build({ pool });
       const o = await processor.processSignal({ userId: 1, taskId: 5, textUpdate: 'did a thing today.' });
       await processor.runBackgroundRecommendation(o);
@@ -780,7 +779,7 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
       const ec = recProvider.getCallLog()[0].evalContext;
       assert.strictEqual(ec.specificity, 4);
       assert.strictEqual(ec.recFocus, 'specificity');
-      const t = JSON.stringify(ec.trajectory);
+      const t = JSON.stringify(ec.coaching.history);
       assert.ok(t.includes('EARLIER UPDATE') && t.includes('EARLIER REC'));
       assert.ok(!t.includes('LATER'));
     });
@@ -839,6 +838,27 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
   });
 
   // ═════════════════════════ cross-cutting ══════════════════════════════════
+  await check('end to end: a balanced employee with nothing new to say gets status "none", with state saved for Aspire', async () => {
+    const { processor, recProvider, pool, callbacks } = build();
+    for (let i = 1; i <= 3; i += 1) {
+      const f = pool.addFeedback({ userId: 1, taskId: 5, updateCount: i, programId: 685, score: 9 }, `good update ${i}`);
+      pool.aimeta.push({ taskUploadId: f.taskUploadId, actComplete: 'complete', recDecision: i === 3 ? 'keep' : 'encourage' });
+    }
+    pool.actStates.push({
+      userId: 1, programId: 685, actKey: coaching.actKey('Explain a coding concept', 'Explain one coding concept simply.'),
+      level: 'normal', requirementsJson: { items: [{ id: 'r1', quote: 'Explain one coding concept', kind: 'action' }], parked: [] }, constraintsJson: [],
+    });
+    recProvider.queueResponse({ assessment: { requirements: [{ id: 'r1', status: 'met' }], drafts: {} } });
+    const o = await processor.processSignal({ userId: 1, taskId: 5, textUpdate: 'Explained modifier 25 with two claims and the coder fixed both.' });
+    o.gen1.context.finalScore = { value: 9 };
+    await processor.runBackgroundRecommendation(o);
+    const cb = callbacks[0];
+    assert.strictEqual(cb.status, 'none');
+    assert.strictEqual(cb.recDecision, 'none');
+    assert.strictEqual(cb.actState, 'balanced');
+    assert.ok(!('recommendation' in cb) && cb.actKey);
+  });
+
   await check('every query is parameterised and read-only (SELECT only)', async () => {
     const { processor, pool } = build();
     pool.addFeedback({ userId: 1, taskId: 5, updateCount: 1, programId: 685 }, 'x');

@@ -10,7 +10,7 @@ const { domainContextEnabled, aiContextEnabled, deterministicScoringEnabled } = 
  * stored in hab_taskupdateaimeta can be compared across prompt revisions.
  * getPromptVersion() appends short tags for the prompt features currently switched on.
  */
-const PROMPT_VERSION = 'sig-2026.12.1';
+const PROMPT_VERSION = 'sig-2026.12.3';
 
 function getPromptVersion() {
   const tags = [];
@@ -67,10 +67,18 @@ function composeSystemPrompt(base, { domainBlock = '', calibration = false } = {
  *           previousTaskName?: string, previousTaskDescription?: string }} [ctx]
  * @returns {string} the user-message content for the evaluation call
  */
+// What a note is built around, rotated by update number so consecutive notes do not read the same.
+const NOTE_FOCUS = [
+  'the particular case, item or people handled today',
+  'the method or checks the participant used',
+  'the result or finding the participant reported',
+  'the decision or judgement the participant made',
+];
+
 function buildEvaluationUserPrompt(habitUpdate, {
   previousUpdate = '', previousFeedback = '',
   previousTaskName = '', previousTaskDescription = '',
-  domainContext = null,
+  domainContext = null, coachingNote = null,
 } = {}) {
   const payload = habitUpdate.toPromptPayload();
   const domainBlock = buildDomainBlock(domainContext);
@@ -100,6 +108,27 @@ function buildEvaluationUserPrompt(habitUpdate, {
       previousFeedback || '(none)',
       `---`,
     );
+  }
+
+  // Rules for the NOTE only. They are sent here, and only when there is history to act on, so the
+  // scoring instructions (system prompt) stay exactly as they were and a first update is unchanged.
+  if (coachingNote || previousFeedback) {
+    lines.push(
+      'FEEDBACK NOTE SETTINGS (apply after all scores are final; they shape the wording of the note only, never any score):',
+      '- Name something missing only if it matters: something the task asks for, or a missing action, method or result. Otherwise say only what was done well.',
+      '- If the task asks for a number of people or items, first number the ones this update actually reports on. Never write "all" unless you reached that number; if fewer, the note says "only N of M".',
+      '- Do not comment on length or ask for more detail on a strong update.',
+    );
+    if (coachingNote?.turn) {
+      lines.push(`- Speak to the participant as "You". Build this note around ${NOTE_FOCUS[coachingNote.turn % NOTE_FOCUS.length]}, naming it exactly.`);
+    }
+    if (coachingNote?.level === 'simple' || coachingNote?.level === 'guided') {
+      lines.push('- Use short sentences and everyday words.');
+    }
+    if (coachingNote?.unavailable?.length) {
+      lines.push('- The participant earlier said the following is not available. Do not call it missing:',
+        ...coachingNote.unavailable.map((q) => `  "${q}"`));
+    }
   }
 
   lines.push(

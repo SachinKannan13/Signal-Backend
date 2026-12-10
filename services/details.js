@@ -48,6 +48,29 @@ function buildCallbackPayload({ feedbackId, taskUploadId = null, result }) {
   if (Number.isFinite(result.attempts)) extras.recAttempts = result.attempts;
   if (Number.isFinite(result.latencyMs)) extras.recLatencyMs = result.latencyMs;
 
+  // What was decided about the update, for Aspire to store (state, level, card, constraints).
+  const c = result.failed ? null : result.coaching;
+  if (c) {
+    Object.assign(extras, {
+      actKey: result.act?.key,
+      taskName: result.act?.taskName,
+      programId: result.act?.programId ?? undefined,
+      actState: c.state,
+      level: c.level,
+      needsSupport: c.needsSupport,
+      actComplete: c.actComplete,
+      actedOnLastAdvice: c.actedOnLastAdvice,
+      recDecision: c.decision,
+      recTopic: c.topic,
+      requirements: { items: c.requirements, parked: c.parked },
+      constraints: c.constraints,
+      assessment: c.assessment,
+    });
+  }
+
+  // 'none': the update was assessed and there is nothing worth saying. No card is shown.
+  if (!result.failed && result.noCard) return { feedbackId, ...extras, status: 'none' };
+
   const ready = !result.failed && RecommendationEngine.isValidText(result.recommendation);
   if (ready) {
     return { feedbackId, ...extras, recommendation: result.recommendation, status: 'ready' };

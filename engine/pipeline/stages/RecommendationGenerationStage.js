@@ -5,7 +5,7 @@
 const { BaseStage } = require('./BaseStage');
 const { RecommendationEngine } = require('../../services/RecommendationEngine');
 const { computeRecFocus } = require('../../services/recFocus');
-const { trajectoryEnabled } = require('../../config/featureFlags');
+const coaching = require('../../services/coaching');
 
 /**
  * RecommendationGenerationStage — SECOND generation: calls the AI
@@ -18,8 +18,8 @@ const { trajectoryEnabled } = require('../../config/featureFlags');
  *  4. The generated FEEDBACK                — context.feedback
  * Plus memory: the previous recommendation given (context.priorAdvice).
  *
- * REDESIGN (P1): when the model answers but the text is invalid (empty, leaked
- * JSON, a fallback string, too short) the stage makes ONE extra attempt. If that
+ * The model returns a judgement, and coaching.decide() turns it into the card.
+ * When the output is unusable the stage makes ONE extra attempt. If that
  * is invalid too, the result is FAILED (context.recommendationFailed = true,
  * recommendationError = 'invalid_output') — a fallback string is never a result.
  * Bookkeeping for the callback: context.recAttempts, context.recLatencyMs,
@@ -33,12 +33,13 @@ const { trajectoryEnabled } = require('../../config/featureFlags');
  * CONTEXT CONTRACT:
  *  Reads:  context.evaluationFailed, context.rawEvaluation, context.uvScore,
  *          context.eqScore, context.feedback, context.repetitionResult,
- *          context.priorAdvice, context.domainContext, context.trajectory,
- *          context.updateCount
+ *          context.domainContext, context.coachingInput, context.updateCount,
+ *          context.finalScore
  *  Writes: context.rawRecommendation    (on success)
  *          context.recommendationFailed (on failure or skipped)
  *          context.recommendationError  (on failure)
  *          context.recAttempts / recLatencyMs / recFocus
+ *          context.coachingResult / noCard (see engine/services/coaching.js)
  *
  * LAYER: Pipeline/Stages
  */
@@ -76,41 +77,39 @@ class RecommendationGenerationStage extends BaseStage {
       return context;
     }
 
-    const evalContext = this.#buildEvalContext(context);
+    const evalContext = this.#buildEvalContext(habitUpdate, context);
     context.recFocus = evalContext.recFocus;
     const startedAt = Date.now();
 
     try {
-      const maxAttempts = 2; // first try + ONE extra when the output parses but is invalid
+      const maxAttempts = 2; // first try + ONE extra when the output parses but is unusable
       let raw = null;
+      let result = null;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         context.recAttempts = attempt;
         raw = await this.#retryHandler.execute(
           () => this.#recommendationGenerator.generateRecommendation(habitUpdate, evalContext),
           `recommend:${habitUpdate.toUserKey()}`
         );
-        if (RecommendationEngine.isValidText(raw?.recommendation)) break;
-        this.logger.warn('Recommendation output invalid', {
+        result = this.#decide(habitUpdate, context, evalContext, raw?.assessment, attempt < maxAttempts);
+        if (result) break;
+        if (!evalContext.coaching.requirements.length) evalContext.coaching.splitHint = true;
+        this.logger.warn('Assessment output unusable', {
           stage: this.stageName, user: habitUpdate.toUserKey(), attempt,
-          rawPreview: String(raw?.recommendation ?? '').slice(0, 60),
         });
       }
 
-      context.rawRecommendation = raw;
-
-      if (!RecommendationEngine.isValidText(raw?.recommendation)) {
+      if (!result) {
         context.recommendationFailed = true;
         context.recommendationError  = 'invalid_output';
       } else {
-        this.logger.debug(
-          'Recommendation generation succeeded',
-          {
-            stage:      this.stageName,
-            user:       habitUpdate.toUserKey(),
-            tokenUsage: raw.tokenUsage,
-            attempts:   context.recAttempts,
-          }
-        );
+        context.coachingResult    = result;
+        context.noCard            = result.decision === 'none';
+        context.rawRecommendation = { recommendation: result.recommendation, tokenUsage: raw.tokenUsage };
+        this.logger.debug('Card decided', {
+          stage: this.stageName, user: habitUpdate.toUserKey(), decision: result.decision,
+          state: result.state, level: result.level, attempts: context.recAttempts,
+        });
       }
 
     } catch (error) {
@@ -139,11 +138,32 @@ class RecommendationGenerationStage extends BaseStage {
 
   // ── Private helpers ─────────────────────────────────────────────────────────
 
+  /** Code, not the model, decides state / level / card (engine/services/coaching.js). */
+  #decide(habitUpdate, context, evalContext, assessment, strict) {
+    if (!assessment || typeof assessment !== 'object') return null;
+    const payload = habitUpdate.toPromptPayload();
+    return coaching.decide({
+      assessment,
+      strict,
+      prep: evalContext.coaching,
+      actText: `${payload.taskName}. ${payload.taskDescription}`,
+      updateText: payload.textUpdate,
+      current: {
+        score: context.finalScore?.value ?? 0,
+        validityLabel: evalContext.validityLabel,
+        repetitionFlag: evalContext.repetitionFlag,
+      },
+      focus: evalContext.recFocus,
+      updateCount: context.updateCount ?? 1,
+      now: context.coachingInput?.now ?? new Date(),
+    });
+  }
+
   /**
    * Flattens pipeline context into the plain evalContext object the
    * IRecommendationGenerator contract expects.
    */
-  #buildEvalContext(context) {
+  #buildEvalContext(habitUpdate, context) {
     const raw = context.rawEvaluation ?? {};
     const evalContext = {
       uvs:                 context.uvScore?.value ?? raw.uvs ?? 0,
@@ -158,21 +178,11 @@ class RecommendationGenerationStage extends BaseStage {
       validityLabel:       context.uvScore?.validityLabel ?? '',
       repetitionFlag:      context.repeatFlagOverride ?? context.repetitionResult?.flag ?? 'NONE',
       feedback:            context.feedback ?? '',
-      priorRecommendation: context.priorAdvice?.lastRecommendation ?? '',
+      updateCount:         context.updateCount ?? null,
     };
-
-    // F2 (TRAJECTORY_CONTEXT_ENABLED): focus is decided in code (weakest pillar/flag)
-    // and the redesigned Gen 2 rules + history are passed along. With the flag off the
-    // focus is still computed (for the callback's recFocus) but with the legacy order,
-    // and nothing else is added, so the prompt is unchanged.
-    const trajectory = trajectoryEnabled();
-    evalContext.recFocus = computeRecFocus(evalContext, { mode: trajectory ? 'weakest' : 'legacy' });
+    evalContext.recFocus = computeRecFocus(evalContext, { mode: 'weakest' });
     if (context.domainContext) evalContext.domainContext = context.domainContext;
-    if (trajectory) {
-      evalContext.trajectoryMode = true;
-      evalContext.updateCount    = context.updateCount ?? null;
-      if (context.trajectory) evalContext.trajectory = context.trajectory;
-    }
+    evalContext.coaching = coaching.prepare(context.coachingInput ?? {});
     return evalContext;
   }
 }

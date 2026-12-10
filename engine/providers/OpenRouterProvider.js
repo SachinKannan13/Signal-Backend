@@ -264,10 +264,10 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
   async evaluate(habitUpdate, {
     previousUpdate = '', previousFeedback = '',
     previousTaskName = '', previousTaskDescription = '',
-    domainContext = null,
+    domainContext = null, coachingNote = null,
   } = {}) {
     const userPrompt = buildEvaluationUserPrompt(habitUpdate, {
-      previousUpdate, previousFeedback, previousTaskName, previousTaskDescription, domainContext,
+      previousUpdate, previousFeedback, previousTaskName, previousTaskDescription, domainContext, coachingNote,
     });
     const deterministic = deterministicScoringEnabled();
     const systemPrompt = composeSystemPrompt(OpenRouterProvider.SYSTEM_PROMPT, {

@@ -95,7 +95,7 @@ Response `201` (~2-3s):
     "relevance": 20, "specificity": 18, "authenticity": 20, "structure": 20,
     "action": 1, "process": 1, "outcome": 0,
     "repetitionFlag": "NONE", "textHash": "<sha256 of lowercased, whitespace-collapsed, trimmed text>",
-    "genModel": "<model id>", "promptVersion": "sig-2026.12.1", "latencyMs": 1840, "failureReason": null
+    "genModel": "<model id>", "promptVersion": "sig-2026.12.3", "latencyMs": 1840, "failureReason": null
   }
 }
 ```
@@ -112,7 +112,7 @@ Errors: `401` (bad/missing API key), `400` (missing fields / validation),
 
 The recommendation is never returned by this endpoint — it's delivered
 later via `POST {ASPIRE_CALLBACK_URL}` with `x-api-key: SIGNAL_TO_ASPIRE_KEY`:
-`{ feedbackId, recommendation, status: 'ready' }` or `{ feedbackId, status: 'failed' }`.
+`{ feedbackId, recommendation, status: 'ready' }`, `{ feedbackId, status: 'none' }` (nothing worth saying) or `{ feedbackId, status: 'failed' }`.
 The payload now also carries (optional) `taskUploadId`, `recFocus`, `recAttempts`, `recLatencyMs`
 and, on failure, `failureReason`. **An invalid / empty / fallback recommendation is always
 sent as `status: 'failed'` with no text** (after ONE extra attempt inside the Gen 2 stage) —
@@ -153,7 +153,7 @@ There are no environment switches for the redesign: nothing reads `.env` for it,
 
 - **Domain context** — a `DOMAIN CONTEXT` block (program name + description, normalised designation) goes into the Gen 1 and Gen 2 user prompts, plus a system rule "interpret ambiguous task terms inside this domain, never suggest outside topics". Skipped silently when data is missing.
 - **`hab_aicontexts`** — read per program (falls back to customer, cached 5 min); enriches the block with field / audience / brief / glossary / avoid-topics. `goodExample` is used only on a participant's first update of a task or when their `hab_usercoachingprofiles` row says they are struggling.
-- **Trajectory** — Gen 2 gets the last 3 ok updates (≤200-char excerpts + score + reflected flag), the last 3 delivered recommendations and the `hab_usercoachingprofiles` row; the focus is chosen in code (relevance 0 → task behaviour, repeat → what is new, else the weakest pillar/flag).
+- **Coaching decision** — Gen 2 gets the last 5 ok updates (up to 1500 chars each) with their cards and the `hab_useractstates` row. The model only judges the update (ACT requirements met / missing / unavailable) and drafts wording; `engine/services/coaching.js` decides the state, wording level and card (`required`, `workaround`, `quality`, `encourage`, `keep`, `optional`) or no card at all (callback `status: 'none'`).
 - **Deterministic scoring** — Gen 1 `temperature: 0` + `seed` 42 (best effort, depends on the upstream host), a "polish / length / English fluency must not change scores" calibration rule, and exact-repeat detection: the same sha256 `textHash` as an earlier **ok** update of the same user + program/task name sets the repetition flag to `REPEAT` and caps the score at 3 (scale 0-10).
 - **Soft budget** — optional context lookups on the Gen 1 path wait at most 1500 ms; on timeout/error the prompt simply has no extra context.
 - Also always on: `evaluationFailed` + `taskUploadId` echo + `details`, failed-not-ready Gen 2 with one extra attempt, `status = 'ok'` filter in the history queries, history keyed by program + task **name** (falls back to the old `taskId` key if the join or columns are not readable), and `POST /api/recommendation/regenerate`.

@@ -91,15 +91,17 @@ cp .env.example .env
 
 ### Feedback-redesign features (always on, no `.env` lines)
 
-Deploy this build **before** the matching Aspire build (CONTRACT.md "Deploy order"). It is backward
-compatible with the old Aspire. There is nothing to add to `.env`: domain context, `hab_aicontexts`,
+Deploy this build **after** the matching aspire_backend build: Aspire creates the tables signal reads
+and must understand the `none` callback status before signal sends it (see aspire_backend's
+`services/aiFeedback/ARCHITECTURE.md`, "Deploying"). There is nothing to add to `.env`: domain context, `aicontexts`,
 trajectory, deterministic scoring and the exact-repeat cap are always on, and every optional lookup is
 tolerant of a missing table or grant.
 
 DB grants (owner runs them; signal only ever SELECTs): the signal DB login needs `SELECT` on
-`programs`, `hab_aicontexts`, `hab_usercoachingprofiles`, `hab_taskupdateaimeta`,
-`taskUpdateRecommendations` — see `feedback-redesign/phase0.sql` section 2. A missing table/grant is not
-fatal: it logs one warning and the feature is skipped. See README "Feature flags".
+`programs`, `aicontexts`, `usercoachingprofiles`, `useractstates`, `taskupdateaimetas`,
+`taskUpdateRecommendations`. aspire_backend creates the four AI tables with `sequelize.sync()`; see
+aspire_backend's `services/aiFeedback/ARCHITECTURE.md`. Use a service login, not a personal one. A missing table/grant is not
+fatal: it logs one warning and the feature is skipped. See README "Feedback redesign features".
 
 The new `POST /api/recommendation/regenerate` endpoint uses the same `ASPIRE_TO_SIGNAL_KEY` and the
 same in-flight-job draining on SIGTERM as `/api/signal`.

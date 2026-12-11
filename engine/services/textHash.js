@@ -1,6 +1,6 @@
 // signal_backend/engine/services/textHash.js
 //
-// textHash = sha256 hex of the NORMALISED update text (CONTRACT.md section 2):
+// textHash = sha256 hex of the NORMALISED update text (aspire contract, services/aiFeedback/ARCHITECTURE.md):
 // lowercase, collapse all whitespace runs to one space, trim.
 'use strict';
 

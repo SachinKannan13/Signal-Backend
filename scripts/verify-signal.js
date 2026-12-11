@@ -108,7 +108,7 @@ class FakePool {
       return matches[0] ? [matches[0]] : [];
     }
 
-    // Optional context queries added by the redesign (designation, programs, hab_* tables, history
+    // Optional context queries added by the redesign (designation, programs, aspire_backend AI tables, history
     // excerpts) are not part of this original fixture: answer them like a database that does not
     // have them, which the repositories tolerate (no extra context, prompts as before).
     const err = new Error(`FakePool: no such table/column for — ${sql}`);

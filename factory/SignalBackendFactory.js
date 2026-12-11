@@ -212,7 +212,7 @@ function createSignalBackend() {
   // repositories/FeedbackRepository.js.
   const feedbackRepository = new FeedbackRepository(mysqlPool, logger('FeedbackRepository'));
 
-  // READ-ONLY — hab_aicontexts (P2) and hab_usercoachingprofiles (P3), both written by aspire and read
+  // READ-ONLY — aicontexts (P2) and usercoachingprofiles (P3), both written by aspire and read
   // only behind AICONTEXT_ENABLED / TRAJECTORY_CONTEXT_ENABLED. Missing tables = "no data".
   const aiContextRepository = new AiContextRepository(mysqlPool, logger('AiContextRepository'));
 

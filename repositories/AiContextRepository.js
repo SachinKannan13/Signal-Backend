@@ -1,8 +1,11 @@
 // signal_backend/repositories/AiContextRepository.js
 //
-// READ-ONLY access to the two tables Aspire fills for the redesign (CONTRACT.md section 6):
-//   hab_aicontexts            (P2)  per-program / per-customer domain brief
-//   hab_usercoachingprofiles  (P3)  per-user+program coaching profile
+// READ-ONLY access to the tables aspire_backend fills for the redesign (see aspire_backend's
+// services/aiFeedback/ARCHITECTURE.md, "Tables"):
+//   aicontexts            (P2)  per-program / per-customer domain brief
+//   usercoachingprofiles  (P3)  per-user+program coaching profile
+//   useractstates         (P5)  per-user+program+ACT coaching state and level
+//   taskupdateaimetas     (P4)  per-upload pillars/flags, for regeneration
 //
 // If a table (or the SELECT grant on it) is missing, every method behaves as "no data":
 // it logs ONE warning and returns null, and signal continues exactly as it did before.
@@ -15,7 +18,7 @@ const SCHEMA_ERRORS = new Set([
   'ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR', 'ER_TABLEACCESS_DENIED_ERROR', 'ER_COLUMNACCESS_DENIED_ERROR',
 ]);
 
-const DEFAULT_TTL_MS = 5 * 60 * 1000;   // hab_aicontexts change rarely
+const DEFAULT_TTL_MS = 5 * 60 * 1000;   // aicontexts change rarely
 const PROFILE_TTL_MS = 60 * 1000;       // profiles change after each update — keep short
 const MAX_CACHE_ENTRIES = 2000;
 
@@ -67,7 +70,7 @@ class AiContextRepository {
   async #queryScope(scopeType, scopeId) {
     const rows = await this.#pool.execute(
       `SELECT domain, audienceRole, brief, glossary, goodExample, avoidTopics
-         FROM hab_aicontexts
+         FROM aicontexts
         WHERE scopeType = ? AND scopeId = ? AND isActive = 1
         LIMIT 1`,
       [scopeType, scopeId]
@@ -99,7 +102,7 @@ class AiContextRepository {
       }
     } catch (error) {
       if (!SCHEMA_ERRORS.has(error?.code)) throw error;
-      this.#warnOnce('hab_aicontexts', `hab_aicontexts not readable (${error.code}) — continuing without AI context`, { code: error.code });
+      this.#warnOnce('aicontexts', `aicontexts not readable (${error.code}) — continuing without AI context`, { code: error.code });
       result = null;
     }
     this.#store(key, result, this.#ttlMs);
@@ -122,7 +125,7 @@ class AiContextRepository {
     try {
       const rows = await this.#pool.execute(
         `SELECT updatesCount, avgScoreRecent, scoreTrend, typicalWords, recurringGap, reflectionRate, adviceThemesJson
-           FROM hab_usercoachingprofiles
+           FROM usercoachingprofiles
           WHERE userId = ? AND programId = ?
           LIMIT 1`,
         [userId, programId]
@@ -138,7 +141,7 @@ class AiContextRepository {
       }
     } catch (error) {
       if (!SCHEMA_ERRORS.has(error?.code)) throw error;
-      this.#warnOnce('hab_usercoachingprofiles', `hab_usercoachingprofiles not readable (${error.code}) — continuing without profile`, { code: error.code });
+      this.#warnOnce('usercoachingprofiles', `usercoachingprofiles not readable (${error.code}) — continuing without profile`, { code: error.code });
       result = null;
     }
     this.#store(key, result, this.#profileTtlMs);
@@ -154,7 +157,7 @@ class AiContextRepository {
     if (!this.#pool.isEnabled() || programId === null || programId === undefined) return null;
     return this.#actStateQuery(
       `SELECT requirementsJson, constraintsJson, state, level, needsSupport
-         FROM hab_useractstates
+         FROM useractstates
         WHERE userId = ? AND programId = ? AND actKey = ?
         LIMIT 1`,
       [userId, programId, actKey]
@@ -165,7 +168,7 @@ class AiContextRepository {
   async getLatestLevel(userId) {
     if (!this.#pool.isEnabled()) return null;
     const row = await this.#actStateQuery(
-      `SELECT level FROM hab_useractstates WHERE userId = ? ORDER BY lastUpdateAt DESC LIMIT 1`,
+      `SELECT level FROM useractstates WHERE userId = ? ORDER BY lastUpdateAt DESC LIMIT 1`,
       [userId]
     );
     return row?.level ?? null;
@@ -177,13 +180,13 @@ class AiContextRepository {
       return rows?.[0] ?? null;
     } catch (error) {
       if (!SCHEMA_ERRORS.has(error?.code)) throw error;
-      this.#warnOnce('hab_useractstates', `hab_useractstates not readable (${error.code}) — continuing without ACT state`, { code: error.code });
+      this.#warnOnce('useractstates', `useractstates not readable (${error.code}) — continuing without ACT state`, { code: error.code });
       return null;
     }
   }
 
   /**
-   * P4 (regenerate): the hab_taskupdateaimeta row Aspire wrote for this upload (pillars, flags,
+   * P4 (regenerate): the taskupdateaimetas row Aspire wrote for this upload (pillars, flags,
    * repetitionFlag, textHash), so Gen 2 can be re-run with the real evaluation. null when
    * the table/row is missing — the caller then approximates from the stored UVS/EQS.
    * Not cached (a regeneration is a rare, one-off lookup).
@@ -194,7 +197,7 @@ class AiContextRepository {
       const rows = await this.#pool.execute(
         `SELECT relevance, specificity, authenticity, structure, actionFlag, processFlag, outcomeFlag,
                 repetitionFlag, textHash
-           FROM hab_taskupdateaimeta
+           FROM taskupdateaimetas
           WHERE taskUploadId = ?
           LIMIT 1`,
         [taskUploadId]
@@ -202,7 +205,7 @@ class AiContextRepository {
       return rows?.[0] ?? null;
     } catch (error) {
       if (!SCHEMA_ERRORS.has(error?.code)) throw error;
-      this.#warnOnce('hab_taskupdateaimeta', `hab_taskupdateaimeta not readable (${error.code}) — regeneration will approximate pillars from stored scores`, { code: error.code });
+      this.#warnOnce('taskupdateaimetas', `taskupdateaimetas not readable (${error.code}) — regeneration will approximate pillars from stored scores`, { code: error.code });
       return null;
     }
   }

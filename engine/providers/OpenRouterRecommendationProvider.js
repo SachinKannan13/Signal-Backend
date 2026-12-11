@@ -13,7 +13,7 @@ const { buildDomainBlock, DOMAIN_RULE } = require('./shared/domainContext');
  *
  * The model does NOT decide whether a card is shown. It JUDGES the update (what the ACT asks for,
  * what is met / missing / unavailable) and drafts wording. engine/services/coaching.js validates the
- * judgement and decides state, level and card. See feedback-redesign/REFINEMENT_PLAN.md.
+ * judgement and decides state, level and card. Overview: README.md ("Coaching decision").
  *
  * MODEL: config.OPENROUTER_MODEL_RECOMMENDATION (independent of evaluation model).
  * PROVIDER ROUTING: config.OPENROUTER_RECOMMENDATION_PROVIDER_* (independent

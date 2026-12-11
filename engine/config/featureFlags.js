@@ -6,7 +6,7 @@
 // reads the same, and so a future switch could be reintroduced in exactly one place.
 //
 //   domain context      program name/description + designation in both prompts
-//   aicontexts          hab_aicontexts rows enrich the domain context (missing table = no data)
+//   aicontexts          aicontexts rows enrich the domain context (missing table = no data)
 //   trajectory          recent updates, cards and ACT state fed to Gen 2 (see services/coaching.js)
 //   deterministic       temperature 0 + fixed seed, calibration rule, exact-repeat detection
 //   repeat cap          an exact repeat of an earlier update is flagged REPEAT and capped

@@ -6,7 +6,7 @@
 //
 // Values: 'relevance' (do the task behaviour), 'repeat' (say what is new), or the
 // weakest pillar/flag: specificity | authenticity | structure | action | process | outcome.
-// (Same vocabulary as hab_usercoachingprofiles.recurringGap.)
+// (Same vocabulary as usercoachingprofiles.recurringGap.)
 'use strict';
 
 const PILLARS = ['specificity', 'authenticity', 'structure', 'relevance'];

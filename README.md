@@ -101,8 +101,8 @@ Response `201` (~2-3s):
 ```
 
 `evaluationFailed`, `taskUploadId` and `details` are the optional fields added by the
-feedback redesign ([CONTRACT.md](../../aspire_backend-version-1-2/feedback-redesign/CONTRACT.md)
-sections 1-3). When the Gen 1 AI call failed after retries, `evaluationFailed` is `true`
+feedback redesign (contract: aspire_backend's `services/aiFeedback/ARCHITECTURE.md`,
+"Contract with signal_backend"). When the Gen 1 AI call failed after retries, `evaluationFailed` is `true`
 (the zero scores and fallback feedback text are still sent for old Aspire builds), the
 `details` pillars/flags are `null` and `details.failureReason` says why. Old consumers
 ignore all three fields.
@@ -137,7 +137,7 @@ row and the user's history from the DB **read-only**, and then calls the normal 
 its text, its feedback row, the user or the task is missing; `400` for a bad body; `401`
 without the key. Idempotent: a repeat call while the job runs starts nothing new
 (`alreadyRunning: true`); a later call simply regenerates and re-delivers.
-If Aspire has written a `hab_taskupdateaimeta` row, the real pillars/flags are used; otherwise
+If Aspire has written a `taskupdateaimetas` row, the real pillars/flags are used; otherwise
 they are approximated from the stored UVS/EQS (flags from EQS 1/2/3 = action / +process /
 +outcome). Only history *before* this update (`updateCount <` its own) is passed to Gen 2.
 
@@ -152,15 +152,15 @@ they are approximated from the stored UVS/EQS (flags from EQS 1/2/3 = action / +
 There are no environment switches for the redesign: nothing reads `.env` for it, so no new `.env` line is needed.
 
 - **Domain context** — a `DOMAIN CONTEXT` block (program name + description, normalised designation) goes into the Gen 1 and Gen 2 user prompts, plus a system rule "interpret ambiguous task terms inside this domain, never suggest outside topics". Skipped silently when data is missing.
-- **`hab_aicontexts`** — read per program (falls back to customer, cached 5 min); enriches the block with field / audience / brief / glossary / avoid-topics. `goodExample` is used only on a participant's first update of a task or when their `hab_usercoachingprofiles` row says they are struggling.
-- **Coaching decision** — Gen 2 gets the last 5 ok updates (up to 1500 chars each) with their cards and the `hab_useractstates` row. The model only judges the update (ACT requirements met / missing / unavailable) and drafts wording; `engine/services/coaching.js` decides the state, wording level and card (`required`, `workaround`, `quality`, `encourage`, `keep`, `optional`) or no card at all (callback `status: 'none'`).
+- **`aicontexts`** — read per program (falls back to customer, cached 5 min); enriches the block with field / audience / brief / glossary / avoid-topics. `goodExample` is used only on a participant's first update of a task or when their `usercoachingprofiles` row says they are struggling.
+- **Coaching decision** — Gen 2 gets the last 5 ok updates (up to 1500 chars each) with their cards and the `useractstates` row. The model only judges the update (ACT requirements met / missing / unavailable) and drafts wording; `engine/services/coaching.js` decides the state, wording level and card (`required`, `workaround`, `quality`, `encourage`, `keep`, `optional`) or no card at all (callback `status: 'none'`).
 - **Deterministic scoring** — Gen 1 `temperature: 0` + `seed` 42 (best effort, depends on the upstream host), a "polish / length / English fluency must not change scores" calibration rule, and exact-repeat detection: the same sha256 `textHash` as an earlier **ok** update of the same user + program/task name sets the repetition flag to `REPEAT` and caps the score at 3 (scale 0-10).
 - **Soft budget** — optional context lookups on the Gen 1 path wait at most 1500 ms; on timeout/error the prompt simply has no extra context.
 - Also always on: `evaluationFailed` + `taskUploadId` echo + `details`, failed-not-ready Gen 2 with one extra attempt, `status = 'ok'` filter in the history queries, history keyed by program + task **name** (falls back to the old `taskId` key if the join or columns are not readable), and `POST /api/recommendation/regenerate`.
 
 To change a constant (cap score, seed, budget) edit `engine/config/featureFlags.js`.
 
-**Database access** (all SELECT; nothing is ever written): the read-only login needs `SELECT` on `programs`, `hab_aicontexts`, `hab_usercoachingprofiles`, `hab_taskupdateaimeta`, `taskUpdateRecommendations` (see `feedback-redesign/phase0.sql` section 2). A missing table or grant is logged once at `warn` and the service carries on without that context.
+**Database access** (all SELECT; nothing is ever written): the read-only login needs `SELECT` on `programs`, `aicontexts`, `usercoachingprofiles`, `useractstates`, `taskupdateaimetas`, `taskUpdateRecommendations`. aspire_backend creates the AI tables (see aspire_backend's `services/aiFeedback/ARCHITECTURE.md`); the DBA grants the login once per schema. A missing table or grant is logged once at `warn` and the service carries on without that context.
 
 ## Verification
 
@@ -198,7 +198,7 @@ signal_backend/
   repositories/
     UserTaskLookupRepository.js     — read-only users/customers/tasks/programs queries (MySQL)
     FeedbackRepository.js           — read-only taskUpdateFeedbacks history / trajectory queries (MySQL)
-    AiContextRepository.js          — read-only hab_aicontexts / hab_usercoachingprofiles / hab_taskupdateaimeta (tolerant of missing tables)
+    AiContextRepository.js          — read-only aicontexts / usercoachingprofiles / taskupdateaimetas (tolerant of missing tables)
   services/
     SignalProcessor.js              — the one new orchestration/business-logic file
     aspireCallback.js               — Gen 2 delivery (retry/backoff/logging; never sends a fallback as "ready")

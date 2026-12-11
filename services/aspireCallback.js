@@ -15,7 +15,7 @@ const DEFAULT_RETRY_ATTEMPTS = 3;
 const DEFAULT_BACKOFF_MS = 500;
 
 /**
- * Last line of defence (CONTRACT.md section 3): a 'ready' payload whose text is empty or one
+ * Last line of defence (aspire contract, services/aiFeedback/ARCHITECTURE.md): a 'ready' payload whose text is empty or one
  * of the fallback strings is turned into a 'failed' payload with no text.
  */
 function sanitizePayload(payload) {

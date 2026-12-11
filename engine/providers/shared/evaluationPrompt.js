@@ -7,7 +7,7 @@ const { domainContextEnabled, aiContextEnabled, deterministicScoringEnabled } = 
 
 /**
  * PROMPT_VERSION — bump whenever any Gen 1 / Gen 2 prompt text changes so scores
- * stored in hab_taskupdateaimeta can be compared across prompt revisions.
+ * stored in taskupdateaimetas can be compared across prompt revisions.
  * getPromptVersion() appends short tags for the prompt features currently switched on.
  */
 const PROMPT_VERSION = 'sig-2026.12.3';

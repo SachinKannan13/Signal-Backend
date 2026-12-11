@@ -103,7 +103,7 @@ class SignalProcessor {
     if (aiContextEnabled() && this.#aiContextRepository) {
       aiContext = await this.#soft(
         this.#aiContextRepository.getAiContext({ programId: effectiveProgramId, customerId: user.customerId ?? null }),
-        'hab_aicontexts'
+        'aicontexts'
       );
     }
 
@@ -260,7 +260,7 @@ class SignalProcessor {
    * ONLY delivery path (no pull/GET fallback, see services/aspireCallback.js).
    *
    * An invalid / empty / fallback recommendation is delivered as status 'failed'
-   * with NO text (CONTRACT.md section 3) — never as 'ready'.
+   * with NO text (aspire contract, services/aiFeedback/ARCHITECTURE.md) — never as 'ready'.
    *
    * @param {object} gen1Outcome - return value of processSignal()
    */
@@ -345,7 +345,7 @@ class SignalProcessor {
       });
 
       const meta = this.#aiContextRepository
-        ? await this.#soft(this.#aiContextRepository.getAiMeta(taskUploadId), 'hab_taskupdateaimeta')
+        ? await this.#soft(this.#aiContextRepository.getAiMeta(taskUploadId), 'taskupdateaimetas')
         : null;
       const gen1 = SignalProcessor.buildSyntheticGen1(upload, meta);
 
@@ -373,7 +373,7 @@ class SignalProcessor {
 
   /**
    * Rebuilds the pipeline context Gen 2 reads, from the stored feedback row (+ the
-   * hab_taskupdateaimeta row when Aspire has one). Without a meta row the pillars/flags
+   * taskupdateaimetas row when Aspire has one). Without a meta row the pillars/flags
    * are approximated from the stored UVS/EQS (documented in README).
    */
   static buildSyntheticGen1(upload, meta) {

@@ -1,6 +1,6 @@
 // signal_backend/scripts/test-feedback-redesign.js
 //
-// Dependency-free tests for the feedback/recommendation redesign (CONTRACT.md), phases P1-P4.
+// Dependency-free tests for the feedback/recommendation redesign (contract: aspire_backend services/aiFeedback/ARCHITECTURE.md), phases P1-P4.
 // No database, no network, no real LLM: a fake in-memory pool, Mock providers, and a fake
 // `fetch` that captures the request an LLM provider WOULD have sent.
 //
@@ -88,10 +88,10 @@ class FakePool {
     this.feedbacks = [];                    // taskUpdateFeedbacks rows
     this.uploads = {};                      // id -> text
     this.recommendations = [];              // { taskUpdateFeedbackId, status, recommendation }
-    this.hab_aicontexts = [];
+    this.aicontexts = [];
     this.profiles = [];
     this.aimeta = [];
-    this.actStates = [];                    // hab_useractstates rows
+    this.actStates = [];                    // useractstates rows
     this.disableDesignation = false;
   }
 
@@ -148,7 +148,7 @@ class FakePool {
       }
       return [out];
     }
-    if (sql.includes('FROM hab_useractstates')) {
+    if (sql.includes('FROM useractstates')) {
       const rows = this.actStates.filter((s) => s.userId === params[0]);
       if (!sql.includes('actKey = ?')) return rows.slice(-1);
       return rows.filter((s) => s.programId === params[1] && s.actKey === params[2]);
@@ -164,16 +164,16 @@ class FakePool {
         };
       });
     }
-    if (sql.includes('FROM hab_aicontexts')) {
+    if (sql.includes('FROM aicontexts')) {
       const [scopeType, scopeId] = params;
-      const r = this.hab_aicontexts.find((c) => c.scopeType === scopeType && c.scopeId === scopeId && c.isActive !== 0);
+      const r = this.aicontexts.find((c) => c.scopeType === scopeType && c.scopeId === scopeId && c.isActive !== 0);
       return r ? [r] : [];
     }
-    if (sql.includes('FROM hab_usercoachingprofiles')) {
+    if (sql.includes('FROM usercoachingprofiles')) {
       const r = this.profiles.find((p) => p.userId === params[0] && p.programId === params[1]);
       return r ? [r] : [];
     }
-    if (sql.includes('FROM hab_taskupdateaimeta')) {
+    if (sql.includes('FROM taskupdateaimetas')) {
       const r = this.aimeta.find((m) => m.taskUploadId === params[0]);
       return r ? [r] : [];
     }
@@ -542,10 +542,10 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
     assert.ok(r.body.details.textHash);
   });
 
-  await check('P2 hab_aicontexts: program -> customer fallback chain; fields enrich the block; avoidTopics/glossary/brief present', async () => {
+  await check('P2 aicontexts: program -> customer fallback chain; fields enrich the block; avoidTopics/glossary/brief present', async () => {
     await withEnv({ DOMAIN_CONTEXT_ENABLED: 'true', AICONTEXT_ENABLED: 'true' }, async () => {
       const { processor, pool, evalProvider } = build();
-      pool.hab_aicontexts.push({ scopeType: 'customer', scopeId: 9, domain: 'Medical coding (healthcare revenue cycle)', audienceRole: 'Medical coders and QA auditors', brief: 'Coders assign ICD-10/CPT codes.', glossary: { 'coding concept': 'a medical coding rule such as a modifier' }, goodExample: 'EXAMPLE_TEXT', avoidTopics: '["programming","software"]' });
+      pool.aicontexts.push({ scopeType: 'customer', scopeId: 9, domain: 'Medical coding (healthcare revenue cycle)', audienceRole: 'Medical coders and QA auditors', brief: 'Coders assign ICD-10/CPT codes.', glossary: { 'coding concept': 'a medical coding rule such as a modifier' }, goodExample: 'EXAMPLE_TEXT', avoidTopics: '["programming","software"]' });
       await processor.processSignal({ userId: 1, taskId: 5, textUpdate: 'did a thing today.' });
       const dc = evalProvider.getCallLog()[0].previousContext.domainContext;
       assert.strictEqual(dc.aiContext.scopeType, 'customer');
@@ -558,16 +558,16 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
       assert.ok(usr.includes('Do not bring in: programming, software'));
       assert.ok(usr.includes('EXAMPLE_TEXT'), 'first update of the task => example included');
 
-      pool.hab_aicontexts.push({ scopeType: 'program', scopeId: 685, domain: 'PROGRAM LEVEL DOMAIN' });
+      pool.aicontexts.push({ scopeType: 'program', scopeId: 685, domain: 'PROGRAM LEVEL DOMAIN' });
       const fresh = new AiContextRepository(pool, stubLogger);
       assert.strictEqual((await fresh.getAiContext({ programId: 685, customerId: 9 })).domain, 'PROGRAM LEVEL DOMAIN');
     });
   });
 
-  await check('P2 hab_aicontexts: goodExample only on the first update or when struggling', async () => {
+  await check('P2 aicontexts: goodExample only on the first update or when struggling', async () => {
     await withEnv({ DOMAIN_CONTEXT_ENABLED: 'true', AICONTEXT_ENABLED: 'true', TRAJECTORY_CONTEXT_ENABLED: 'true' }, async () => {
       const { processor, pool, evalProvider } = build();
-      pool.hab_aicontexts.push({ scopeType: 'program', scopeId: 685, domain: 'D', goodExample: 'EXAMPLE_TEXT' });
+      pool.aicontexts.push({ scopeType: 'program', scopeId: 685, domain: 'D', goodExample: 'EXAMPLE_TEXT' });
       pool.addFeedback({ userId: 1, taskId: 5, updateCount: 1, programId: 685 }, 'earlier');
       await processor.processSignal({ userId: 1, taskId: 5, textUpdate: 'second update here.' });
       assert.strictEqual(evalProvider.getCallLog()[0].previousContext.domainContext.includeExample, false);
@@ -578,10 +578,10 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
     });
   });
 
-  await check('P2 hab_aicontexts: missing table / grant => behaves as today, warns once, caches', async () => {
+  await check('P2 aicontexts: missing table / grant => behaves as today, warns once, caches', async () => {
     await withEnv({ DOMAIN_CONTEXT_ENABLED: 'true', AICONTEXT_ENABLED: 'true' }, async () => {
       const pool = new FakePool();
-      pool.failOn.push({ includes: 'FROM hab_aicontexts', code: 'ER_NO_SUCH_TABLE' });
+      pool.failOn.push({ includes: 'FROM aicontexts', code: 'ER_NO_SUCH_TABLE' });
       let warns = 0;
       const repo = new AiContextRepository(pool, { ...stubLogger, warn: () => { warns += 1; } });
       assert.strictEqual(await repo.getAiContext({ programId: 685, customerId: 9 }), null);
@@ -594,20 +594,20 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
     });
   });
 
-  await check('P2 hab_aicontexts: cached briefly in memory (TTL)', async () => {
+  await check('P2 aicontexts: cached briefly in memory (TTL)', async () => {
     const pool = new FakePool();
-    pool.hab_aicontexts.push({ scopeType: 'program', scopeId: 685, domain: 'D1' });
+    pool.aicontexts.push({ scopeType: 'program', scopeId: 685, domain: 'D1' });
     let now = 1000;
     const repo = new AiContextRepository(pool, stubLogger, { now: () => now, ttlMs: 5000 });
     await repo.getAiContext({ programId: 685 });
     await repo.getAiContext({ programId: 685 });
-    assert.strictEqual(pool.calls.filter((c) => c.sql.includes('hab_aicontexts')).length, 1);
+    assert.strictEqual(pool.calls.filter((c) => c.sql.includes('aicontexts')).length, 1);
     now += 6000;
-    pool.hab_aicontexts[0].domain = 'D2';
+    pool.aicontexts[0].domain = 'D2';
     assert.strictEqual((await repo.getAiContext({ programId: 685 })).domain, 'D2');
   });
 
-  await check('P2 hab_aicontexts: a failing lookup never breaks Gen 1 (swallowed => no context)', async () => {
+  await check('P2 aicontexts: a failing lookup never breaks Gen 1 (swallowed => no context)', async () => {
     await withEnv({ DOMAIN_CONTEXT_ENABLED: 'true', AICONTEXT_ENABLED: 'true' }, async () => {
       const { processor, aiRepo, evalProvider } = build();
       aiRepo.getAiContext = async () => { throw new Error('boom'); };
@@ -698,10 +698,10 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
     });
   });
 
-  await check('P3 flags: hab_usercoachingprofiles / history tables missing => Gen 2 still runs, prompt falls back gracefully', async () => {
+  await check('P3 flags: usercoachingprofiles / history tables missing => Gen 2 still runs, prompt falls back gracefully', async () => {
     await withEnv({ TRAJECTORY_CONTEXT_ENABLED: 'true' }, async () => {
       const pool = new FakePool();
-      pool.failOn.push({ includes: 'hab_usercoachingprofiles', code: 'ER_NO_SUCH_TABLE' }, { includes: 'taskUpdateRecommendations', code: 'ER_TABLEACCESS_DENIED_ERROR' }, { includes: 'hab_useractstates', code: 'ER_NO_SUCH_TABLE' });
+      pool.failOn.push({ includes: 'usercoachingprofiles', code: 'ER_NO_SUCH_TABLE' }, { includes: 'taskUpdateRecommendations', code: 'ER_TABLEACCESS_DENIED_ERROR' }, { includes: 'useractstates', code: 'ER_NO_SUCH_TABLE' });
       const { processor, callbacks } = build({ pool });
       const o = await processor.processSignal({ userId: 1, taskId: 5, textUpdate: 'did a thing today.' });
       await processor.runBackgroundRecommendation(o);
@@ -764,7 +764,7 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
     assert.strictEqual(recProvider.getCallLog()[0].habitUpdate.textUpdate, 'I re-coded the denied claim using modifier 25.');
   });
 
-  await check('P4 regenerate: uses hab_taskupdateaimeta pillars/flags when present; history excludes this and later updates', async () => {
+  await check('P4 regenerate: uses taskupdateaimetas pillars/flags when present; history excludes this and later updates', async () => {
     await withEnv({ TRAJECTORY_CONTEXT_ENABLED: 'true' }, async () => {
       const { processor, pool, recProvider } = build();
       const earlier = pool.addFeedback({ userId: 1, taskId: 5, updateCount: 1, programId: 685 }, 'EARLIER UPDATE');
@@ -785,10 +785,10 @@ const DC = { programName: 'Medical Coding Mastery', programDescription: 'Daily h
     });
   });
 
-  await check('P4 regenerate: without hab_taskupdateaimeta (table missing) approximates from stored scores and still works', async () => {
+  await check('P4 regenerate: without taskupdateaimetas (table missing) approximates from stored scores and still works', async () => {
     const { processor, pool, callbacks } = build();
     seedUpload(pool);
-    pool.failOn.push({ includes: 'FROM hab_taskupdateaimeta', code: 'ER_NO_SUCH_TABLE' });
+    pool.failOn.push({ includes: 'FROM taskupdateaimetas', code: 'ER_NO_SUCH_TABLE' });
     const s = await startApp(processor);
     await s.post('/api/recommendation/regenerate', { taskUploadId: 555 });
     await s.drain(); await s.close();

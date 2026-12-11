@@ -1,6 +1,6 @@
 // signal_backend/routes/recommendation.js
 //
-// POST /api/recommendation/regenerate  { taskUploadId }   (CONTRACT.md section 5)
+// POST /api/recommendation/regenerate  { taskUploadId }   (aspire contract, services/aiFeedback/ARCHITECTURE.md)
 //
 // Aspire asks signal to re-run Gen 2 (the recommendation) for an update whose recommendation
 // is missing or failed. Signal re-reads the upload text, task, feedback row and history from

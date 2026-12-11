@@ -69,7 +69,7 @@ const RecommendationFallback = Object.freeze({
   EVAL_FAILED: 'Evaluation failed - please review manually',
   MODEL_ERROR: 'Evaluation failed - model error',
   // Used by SignalProcessor when the background Gen 2 job itself crashed.
-  // Never delivered as a 'ready' recommendation (see CONTRACT.md section 3).
+  // Never delivered as a 'ready' recommendation (see aspire contract, services/aiFeedback/ARCHITECTURE.md).
   GENERATION_FAILED: 'Recommendation could not be generated - please try again later.',
 });
 

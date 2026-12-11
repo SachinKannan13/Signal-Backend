@@ -1,6 +1,6 @@
 // signal_backend/services/details.js
 //
-// Builds the `details` object of the POST /api/signal 201 response (CONTRACT.md section 2)
+// Builds the `details` object of the POST /api/signal 201 response (aspire contract, services/aiFeedback/ARCHITECTURE.md)
 // and the Gen 2 callback payload (section 3). Pure functions.
 'use strict';
 

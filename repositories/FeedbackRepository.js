@@ -212,7 +212,7 @@ class FeedbackRepository {
   /**
    * The last 5 ok updates of this ACT, newest first, with what was decided about each and the card the
    * employee got (and whether they tapped "Got it"). [] when unknown / on schema errors.
-   * Without the new hab_taskupdateaimeta columns it falls back to updates + cards only.
+   * Without the new taskupdateaimetas columns it falls back to updates + cards only.
    */
   async getCoachingHistory(userId, { taskId, beforeUpdateCount = null } = {}) {
     if (!this.#pool.isEnabled() || taskId === null || taskId === undefined) return [];
@@ -227,7 +227,7 @@ class FeedbackRepository {
          ${SAME_TASK_JOIN}
          LEFT JOIN TaskUploadModels tu ON tu.id = f.taskUploadId
          LEFT JOIN taskUpdateRecommendations r ON r.taskUpdateFeedbackId = f.id AND r.status = 'ready'${withMeta ? `
-         LEFT JOIN hab_taskupdateaimeta m ON m.taskUploadId = f.taskUploadId` : ''}
+         LEFT JOIN taskupdateaimetas m ON m.taskUploadId = f.taskUploadId` : ''}
         WHERE ${where}
         ORDER BY f.updateCount DESC, f.createdAt DESC
         LIMIT 8`;

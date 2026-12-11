@@ -84,7 +84,7 @@ function asObject(value) {
  */
 function buildDomainBlock(dc) {
   // Belt and braces: even if a caller hands us data, nothing is rendered unless
-  // DOMAIN_CONTEXT_ENABLED is on (and the hab_aicontexts part only with AICONTEXT_ENABLED).
+  // DOMAIN_CONTEXT_ENABLED is on (and the aicontexts part only with AICONTEXT_ENABLED).
   if (!dc || !domainContextEnabled()) return '';
   const lines = [];
   const ai = aiContextEnabled() ? (dc.aiContext || null) : null;

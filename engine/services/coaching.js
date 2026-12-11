@@ -6,7 +6,7 @@
 //   - the LEVEL    normal | simple | guided                      (how plainly to word things)
 //   - the CARD     required | workaround | quality | encourage | keep | optional | none
 //   - the CONSTRAINTS the employee reported (things they cannot get), which are never asked for again.
-// See feedback-redesign/REFINEMENT_PLAN.md sections 4-7.
+// The rules are SETTINGS and the functions below; overview in README.md ("Coaching decision").
 'use strict';
 
 const crypto = require('crypto');
@@ -118,7 +118,7 @@ function seenAsks(history, topic, level) {
  * @param {object} input
  *   history: newest first [{ text, score, validityLabel, actComplete, repetitionFlag, decision, topic,
  *            level, actedOnLastAdvice, cardText, seen, createdAt }]
- *   stored:  hab_useractstates row or null ({ requirementsJson, constraintsJson, level })
+ *   stored:  useractstates row or null ({ requirementsJson, constraintsJson, level })
  *   otherLevel: the employee's latest level on another ACT
  */
 function prepare({ history = [], stored = null, otherLevel = null, now = new Date() } = {}) {

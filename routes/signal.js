@@ -77,7 +77,7 @@ function createSignalRouter({ signalProcessor, logger }) {
 
   router.post('/', async (req, res) => {
     const { userId, taskId, textUpdate, programId } = req.body ?? {};
-    // Optional (CONTRACT.md section 1). Echoed back as-is; anything that is not a
+    // Optional (aspire contract, services/aiFeedback/ARCHITECTURE.md). Echoed back as-is; anything that is not a
     // number/string identifier is ignored rather than rejected.
     const rawUploadId = req.body?.taskUploadId;
     const taskUploadId = (typeof rawUploadId === 'number' && Number.isFinite(rawUploadId))
@@ -150,7 +150,7 @@ function createSignalRouter({ signalProcessor, logger }) {
       },
       reflectedPrevFeedback: gen1.reflectedPrevFeedback,
       recommendationStatus: 'pending',
-      // NEW optional fields (CONTRACT.md section 2) — old consumers ignore them.
+      // NEW optional fields (aspire contract, services/aiFeedback/ARCHITECTURE.md) — old consumers ignore them.
       evaluationFailed: Boolean(gen1.evaluationFailed),
       taskUploadId,
       details: buildDetails(gen1),

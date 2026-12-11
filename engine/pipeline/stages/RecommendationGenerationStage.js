@@ -3,6 +3,9 @@
 'use strict';
 
 const { BaseStage } = require('./BaseStage');
+const { RecommendationEngine } = require('../../services/RecommendationEngine');
+const { computeRecFocus } = require('../../services/recFocus');
+const coaching = require('../../services/coaching');
 
 /**
  * RecommendationGenerationStage — SECOND generation: calls the AI
@@ -15,6 +18,13 @@ const { BaseStage } = require('./BaseStage');
  *  4. The generated FEEDBACK                — context.feedback
  * Plus memory: the previous recommendation given (context.priorAdvice).
  *
+ * The model returns a judgement, and coaching.decide() turns it into the card.
+ * When the output is unusable the stage makes ONE extra attempt. If that
+ * is invalid too, the result is FAILED (context.recommendationFailed = true,
+ * recommendationError = 'invalid_output') — a fallback string is never a result.
+ * Bookkeeping for the callback: context.recAttempts, context.recLatencyMs,
+ * context.recFocus.
+ *
  * CRITICAL RULE — NEVER THROWS (mirrors AIEvaluationStage exactly):
  *  Absorbs ALL failures after retries. Sets context.recommendationFailed
  *  instead of throwing. One bad call never crashes the batch.
@@ -23,10 +33,13 @@ const { BaseStage } = require('./BaseStage');
  * CONTEXT CONTRACT:
  *  Reads:  context.evaluationFailed, context.rawEvaluation, context.uvScore,
  *          context.eqScore, context.feedback, context.repetitionResult,
- *          context.priorAdvice
+ *          context.domainContext, context.coachingInput, context.updateCount,
+ *          context.finalScore
  *  Writes: context.rawRecommendation    (on success)
  *          context.recommendationFailed (on failure or skipped)
  *          context.recommendationError  (on failure)
+ *          context.recAttempts / recLatencyMs / recFocus
+ *          context.coachingResult / noCard (see engine/services/coaching.js)
  *
  * LAYER: Pipeline/Stages
  */
@@ -54,6 +67,9 @@ class RecommendationGenerationStage extends BaseStage {
    * @returns {Promise<object>} context — NEVER throws, sets failed flag on error
    */
   async doProcess(habitUpdate, context) {
+    context.recAttempts  = 0;
+    context.recLatencyMs = 0;
+
     // No evaluation → nothing to base a recommendation on. Skip the call.
     if (context.evaluationFailed) {
       context.recommendationFailed = true;
@@ -61,24 +77,40 @@ class RecommendationGenerationStage extends BaseStage {
       return context;
     }
 
-    const evalContext = this.#buildEvalContext(context);
+    const evalContext = this.#buildEvalContext(habitUpdate, context);
+    context.recFocus = evalContext.recFocus;
+    const startedAt = Date.now();
 
     try {
-      const rawRecommendation = await this.#retryHandler.execute(
-        () => this.#recommendationGenerator.generateRecommendation(habitUpdate, evalContext),
-        `recommend:${habitUpdate.toUserKey()}`
-      );
+      const maxAttempts = 2; // first try + ONE extra when the output parses but is unusable
+      let raw = null;
+      let result = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        context.recAttempts = attempt;
+        raw = await this.#retryHandler.execute(
+          () => this.#recommendationGenerator.generateRecommendation(habitUpdate, evalContext),
+          `recommend:${habitUpdate.toUserKey()}`
+        );
+        result = this.#decide(habitUpdate, context, evalContext, raw?.assessment, attempt < maxAttempts);
+        if (result) break;
+        if (!evalContext.coaching.requirements.length) evalContext.coaching.splitHint = true;
+        this.logger.warn('Assessment output unusable', {
+          stage: this.stageName, user: habitUpdate.toUserKey(), attempt,
+        });
+      }
 
-      context.rawRecommendation = rawRecommendation;
-
-      this.logger.debug(
-        'Recommendation generation succeeded',
-        {
-          stage:      this.stageName,
-          user:       habitUpdate.toUserKey(),
-          tokenUsage: rawRecommendation.tokenUsage,
-        }
-      );
+      if (!result) {
+        context.recommendationFailed = true;
+        context.recommendationError  = 'invalid_output';
+      } else {
+        context.coachingResult    = result;
+        context.noCard            = result.decision === 'none';
+        context.rawRecommendation = { recommendation: result.recommendation, tokenUsage: raw.tokenUsage };
+        this.logger.debug('Card decided', {
+          stage: this.stageName, user: habitUpdate.toUserKey(), decision: result.decision,
+          state: result.state, level: result.level, attempts: context.recAttempts,
+        });
+      }
 
     } catch (error) {
       // ABSORB — never re-throw from this stage
@@ -92,6 +124,7 @@ class RecommendationGenerationStage extends BaseStage {
       );
 
     } finally {
+      context.recLatencyMs = Date.now() - startedAt;
       // Skipped on the interactive path (context.skipRateLimit) — see the
       // matching comment in AIEvaluationStage.js. Batch contexts are
       // unaffected.
@@ -105,13 +138,34 @@ class RecommendationGenerationStage extends BaseStage {
 
   // ── Private helpers ─────────────────────────────────────────────────────────
 
+  /** Code, not the model, decides state / level / card (engine/services/coaching.js). */
+  #decide(habitUpdate, context, evalContext, assessment, strict) {
+    if (!assessment || typeof assessment !== 'object') return null;
+    const payload = habitUpdate.toPromptPayload();
+    return coaching.decide({
+      assessment,
+      strict,
+      prep: evalContext.coaching,
+      actText: `${payload.taskName}. ${payload.taskDescription}`,
+      updateText: payload.textUpdate,
+      current: {
+        score: context.finalScore?.value ?? 0,
+        validityLabel: evalContext.validityLabel,
+        repetitionFlag: evalContext.repetitionFlag,
+      },
+      focus: evalContext.recFocus,
+      updateCount: context.updateCount ?? 1,
+      now: context.coachingInput?.now ?? new Date(),
+    });
+  }
+
   /**
    * Flattens pipeline context into the plain evalContext object the
    * IRecommendationGenerator contract expects.
    */
-  #buildEvalContext(context) {
+  #buildEvalContext(habitUpdate, context) {
     const raw = context.rawEvaluation ?? {};
-    return {
+    const evalContext = {
       uvs:                 context.uvScore?.value ?? raw.uvs ?? 0,
       relevance:           raw.relevance    ?? 0,
       specificity:         raw.specificity  ?? 0,
@@ -122,10 +176,14 @@ class RecommendationGenerationStage extends BaseStage {
       outcome:             raw.outcome      ?? 0,
       eqs:                 context.eqScore?.value ?? 0,
       validityLabel:       context.uvScore?.validityLabel ?? '',
-      repetitionFlag:      context.repetitionResult?.flag ?? 'NONE',
+      repetitionFlag:      context.repeatFlagOverride ?? context.repetitionResult?.flag ?? 'NONE',
       feedback:            context.feedback ?? '',
-      priorRecommendation: context.priorAdvice?.lastRecommendation ?? '',
+      updateCount:         context.updateCount ?? null,
     };
+    evalContext.recFocus = computeRecFocus(evalContext, { mode: 'weakest' });
+    if (context.domainContext) evalContext.domainContext = context.domainContext;
+    evalContext.coaching = coaching.prepare(context.coachingInput ?? {});
+    return evalContext;
   }
 }
 

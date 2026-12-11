@@ -4,7 +4,10 @@
 
 const { IEvaluator }      = require('../interfaces/IEvaluator');
 const { callOpenAICompatible, extractJson } = require('./shared/openAICompatibleHttp');
-const { buildEvaluationUserPrompt, normalizeEvaluationResponse } = require('./shared/evaluationPrompt');
+const {
+  buildEvaluationUserPrompt, normalizeEvaluationResponse, composeSystemPrompt, buildDomainBlock,
+} = require('./shared/evaluationPrompt');
+const { deterministicScoringEnabled, scoringSeed } = require('../config/featureFlags');
 const { EVALUATION_RESPONSE_FORMAT } = require('./shared/evaluationSchema');
 const { OpenRouterProvider } = require('./OpenRouterProvider');
 
@@ -84,9 +87,15 @@ class GroqProvider extends IEvaluator {
   async evaluate(habitUpdate, {
     previousUpdate = '', previousFeedback = '',
     previousTaskName = '', previousTaskDescription = '',
+    domainContext = null, coachingNote = null,
   } = {}) {
     const userPrompt = buildEvaluationUserPrompt(habitUpdate, {
-      previousUpdate, previousFeedback, previousTaskName, previousTaskDescription,
+      previousUpdate, previousFeedback, previousTaskName, previousTaskDescription, domainContext, coachingNote,
+    });
+    const deterministic = deterministicScoringEnabled();
+    const systemPrompt = composeSystemPrompt(OpenRouterProvider.SYSTEM_PROMPT, {
+      domainBlock: buildDomainBlock(domainContext),
+      calibration: deterministic,
     });
 
     const { content, tokenUsage, requestMs, servedBy, cachedTokens, promptTokens } = await callOpenAICompatible({
@@ -94,11 +103,12 @@ class GroqProvider extends IEvaluator {
       apiKey:      this.#apiKey,
       model:       this.#model,
       messages: [
-        { role: 'system', content: OpenRouterProvider.SYSTEM_PROMPT },
+        { role: 'system', content: systemPrompt },
         { role: 'user',   content: userPrompt },
       ],
       maxTokens:        this.#maxTokens,
-      temperature:      0.1,
+      temperature:      deterministic ? 0 : 0.1,
+      ...(deterministic ? { seed: scoringSeed() } : {}),
       disableReasoning: this.#disableReasoning,
       responseFormat:   this.#useStructuredOutput ? EVALUATION_RESPONSE_FORMAT : null,
       fetchFn:          this.#fetchFn,
@@ -108,7 +118,7 @@ class GroqProvider extends IEvaluator {
 
     const parsed = extractJson(content);
     return normalizeEvaluationResponse(parsed, tokenUsage, {
-      requestMs, servedBy, cachedTokens, promptTokens,
+      requestMs, servedBy, cachedTokens, promptTokens, model: this.#model,
     });
   }
 

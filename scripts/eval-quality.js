@@ -35,6 +35,21 @@
 //                                                   — run the SAME golden set
 //                                                     against a candidate provider
 //
+// LIVE EVAL OF THE FEEDBACK REDESIGN (owner-run; this DOES call the real LLM and costs a
+// few cents — it is never run automatically). Compare the two runs:
+//   1. node scripts/eval-quality.js                                   (all flags off = today)
+//   2. DOMAIN_CONTEXT_ENABLED=true DETERMINISTIC_SCORING_ENABLED=true \
+//      node scripts/eval-quality.js                                   (redesign on)
+// New golden-set cases (the golden set file is data/eval/golden-set.json):
+//   - identical-text pairs  ("identical-pair"): same text twice -> scores must agree
+//     (exactly with DETERMINISTIC_SCORING_ENABLED=true, within 5 UVS otherwise);
+//   - informal-vs-polished pairs ("fluency"): same facts, different English -> UVS within 10
+//     and the same EQS flags (this is what the calibration rule is for);
+//   - ambiguous-term domain case: items with a `domainContext` are sent the DOMAIN CONTEXT
+//     block (needs DOMAIN_CONTEXT_ENABLED=true; AICONTEXT_ENABLED=true for the glossary part)
+//     and may assert relevanceMin / feedbackMustNotMatch (no programming words).
+// Offline self-test of this script (no network, scores are canned): EVALUATION_PROVIDER=mock
+//
 // Exit code: 0 if no rule violations AND (no baseline OR diffs within
 // threshold); 1 otherwise — safe to wire into CI.
 
@@ -46,6 +61,7 @@ const { buildEvaluator } = require('../factory/SignalBackendFactory');
 const { HabitUpdate } = require('../engine/domain/entities/HabitUpdate');
 const { Logger } = require('../engine/infrastructure/Logger');
 const config = require('../engine/config/AppConfig');
+const { deterministicScoringEnabled, domainContextEnabled } = require('../engine/config/featureFlags');
 
 const GOLDEN_SET_PATH = path.join(__dirname, '..', 'data', 'eval', 'golden-set.json');
 const BASELINE_PATH   = path.join(__dirname, '..', 'data', 'eval', 'baseline-results.json');
@@ -117,7 +133,43 @@ function checkRules(item, result) {
   if (h.specificityMax !== undefined && result.specificity > h.specificityMax) {
     violations.push(`[${item.category}] specificity=${result.specificity} exceeds expected max ${h.specificityMax}`);
   }
+  if (h.relevanceMin !== undefined && result.relevance < h.relevanceMin) {
+    violations.push(`[${item.category}] relevance=${result.relevance} below expected min ${h.relevanceMin} (domain context should make this clearly on-task)`);
+  }
+  if (h.feedbackMustNotMatch !== undefined) {
+    const re = new RegExp(h.feedbackMustNotMatch, 'i');
+    if (re.test(result.feedback)) {
+      violations.push(`[${item.category}] feedback drifted outside the domain: "${result.feedback.match(re)[0]}"`);
+    }
+  }
 
+  return violations;
+}
+
+// ── Pair checks (identical text / informal-vs-polished) ─────────────────────
+
+function checkPairs(goldenSet, current) {
+  const byPair = {};
+  for (const item of goldenSet) {
+    if (item.pairId && current[item.id]) (byPair[item.pairId] ||= []).push({ item, r: current[item.id] });
+  }
+  const violations = [];
+  const deterministic = deterministicScoringEnabled();
+  for (const [pairId, members] of Object.entries(byPair)) {
+    if (members.length < 2) continue;
+    const [a, b] = members;
+    const type = a.item.pairType;
+    const uvsDiff = Math.abs(a.r.uvs - b.r.uvs);
+    const flagsDiffer = ['action', 'process', 'outcome'].some((f) => a.r[f] !== b.r[f]);
+    if (type === 'identical') {
+      const limit = deterministic ? 0 : 5;
+      if (uvsDiff > limit) violations.push(`[pair ${pairId}] identical text scored UVS ${a.r.uvs} vs ${b.r.uvs} (allowed difference ${limit})`);
+      if (deterministic && flagsDiffer) violations.push(`[pair ${pairId}] identical text got different EQS flags`);
+    } else if (type === 'fluency') {
+      if (uvsDiff > 10) violations.push(`[pair ${pairId}] same facts, different English: UVS ${a.r.uvs} vs ${b.r.uvs} (allowed 10) — polish is leaking into the score`);
+      if (flagsDiffer) violations.push(`[pair ${pairId}] same facts, different English: EQS flags differ`);
+    }
+  }
   return violations;
 }
 
@@ -176,6 +228,9 @@ function diffAgainstBaseline(current, baseline) {
         previousFeedback: item.previousFeedback || '',
         previousTaskName: item.previousTaskName || '',
         previousTaskDescription: item.previousTaskDescription || '',
+        // Only items that carry a domainContext get one; it is rendered only when
+        // DOMAIN_CONTEXT_ENABLED=true (see engine/providers/shared/domainContext.js).
+        domainContext: item.domainContext || null,
       });
     } catch (error) {
       console.log(`✗ ${item.id} [${item.category}] — evaluator threw: ${error.message}`);
@@ -201,7 +256,12 @@ function diffAgainstBaseline(current, baseline) {
     }
   }
 
-  console.log(`\n${totalViolations === 0 ? '✓' : '✗'} ${totalViolations} rule violation(s) across ${goldenSet.length} items.`);
+  const pairViolations = checkPairs(goldenSet, current);
+  for (const v of pairViolations) console.log(`✗ ${v}`);
+  totalViolations += pairViolations.length;
+
+  console.log(`\nFlags: DOMAIN_CONTEXT_ENABLED=${domainContextEnabled()} DETERMINISTIC_SCORING_ENABLED=${deterministicScoringEnabled()}`);
+  console.log(`${totalViolations === 0 ? '✓' : '✗'} ${totalViolations} rule violation(s) across ${goldenSet.length} items.`);
 
   if (saveBaseline) {
     fs.writeFileSync(BASELINE_PATH, JSON.stringify(current, null, 2) + '\n');

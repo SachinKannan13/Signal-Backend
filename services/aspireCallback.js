@@ -9,11 +9,31 @@
 // recommendations.
 'use strict';
 
+const { RecommendationEngine } = require('../engine/services/RecommendationEngine');
+
 const DEFAULT_RETRY_ATTEMPTS = 3;
 const DEFAULT_BACKOFF_MS = 500;
 
 /**
- * @param {{ feedbackId: string, recommendation?: string, status: 'ready'|'failed' }} payload
+ * Last line of defence (aspire contract, services/aiFeedback/ARCHITECTURE.md): a 'ready' payload whose text is empty or one
+ * of the fallback strings is turned into a 'failed' payload with no text.
+ */
+function sanitizePayload(payload) {
+  if (payload?.status === 'ready' && !RecommendationEngine.isValidText(payload.recommendation)) {
+    const { recommendation, ...rest } = payload; // eslint-disable-line no-unused-vars
+    return { ...rest, status: 'failed', failureReason: rest.failureReason ?? 'invalid_output' };
+  }
+  if ((payload?.status === 'failed' || payload?.status === 'none') && 'recommendation' in payload) {
+    const { recommendation, ...rest } = payload; // eslint-disable-line no-unused-vars
+    return rest;
+  }
+  return payload;
+}
+
+/**
+ * @param {{ feedbackId: string, recommendation?: string, status: 'ready'|'failed'|'none',
+ *           taskUploadId?: number|string, recFocus?: string, recAttempts?: number,
+ *           recLatencyMs?: number, failureReason?: string }} payload
  * @param {{
  *   callbackUrl: string,
  *   apiKey: string,
@@ -25,7 +45,7 @@ const DEFAULT_BACKOFF_MS = 500;
  * }} deps
  * @returns {Promise<boolean>} true if the callback landed (2xx), false if all retries were exhausted
  */
-async function deliverRecommendationCallback(payload, {
+async function deliverRecommendationCallback(rawPayload, {
   callbackUrl,
   apiKey,
   logger,
@@ -34,6 +54,8 @@ async function deliverRecommendationCallback(payload, {
   backoffMs = DEFAULT_BACKOFF_MS,
   delayFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
+  const payload = sanitizePayload(rawPayload);
+
   if (!callbackUrl || !apiKey) {
     logger.error(
       'ASPIRE CALLBACK MISCONFIGURED — ASPIRE_CALLBACK_URL or SIGNAL_TO_ASPIRE_KEY is not set. ' +
@@ -103,4 +125,4 @@ async function deliverRecommendationCallback(payload, {
   return false;
 }
 
-module.exports = { deliverRecommendationCallback };
+module.exports = { deliverRecommendationCallback, sanitizePayload };

@@ -5,6 +5,11 @@
 const { EvaluationResult }       = require('../domain/entities/EvaluationResult');
 const { RepetitionResult }       = require('../domain/valueObjects/RepetitionResult');
 const { RecommendationFallback } = require('../domain/constants/Labels');
+const { textHash } = require('../services/textHash');
+const { classifyFailure } = require('../services/failureReason');
+const {
+  deterministicScoringEnabled, repeatCapMode, repeatCapMaxScore,
+} = require('../config/featureFlags');
 
 /**
  * AIProcessingPipeline — V3 stage order (feedback FIRST, recommendation SECOND):
@@ -130,11 +135,24 @@ class AIProcessingPipeline {
    * @param {object}  [opts]
    * @param {object}  [opts.previous] - previous submission row
    *                  ({ textUpdate, feedback, taskName, ... }) or null
+   * @param {object}  [opts.domainContext] - DOMAIN CONTEXT data for the prompt
+   *                  (flag-guarded upstream; null = prompt unchanged)
+   * @param {number}  [opts.updateCount]   - 1-based update number for this user+task
+   * @param {Set<string>} [opts.priorTextHashes] - textHash of this user's previous
+   *                  ok updates for the same program+task (exact-repeat detection;
+   *                  only passed when DETERMINISTIC_SCORING_ENABLED)
    * @returns {Promise<object>} flat Gen 1 result + the pipeline context
    *                            (needed later by the recommendation job)
    */
-  async processInteractiveFeedback(habitUpdate, { previous = null } = {}) {
+  async processInteractiveFeedback(habitUpdate, {
+    previous = null, domainContext = null, updateCount = null, priorTextHashes = null, coachingNote = null,
+  } = {}) {
+    const startedAt = Date.now();
+    const hash = textHash(habitUpdate.textUpdate);
     const context = {
+      domainContext,
+      updateCount,
+      textHash: hash,
       // RateLimiter.wait() exists to pace back-to-back calls inside a single
       // process's batch loop (processBatch/processRow) — it's a fixed sleep,
       // not a real cross-request limiter (see RateLimiter.js), so it does
@@ -153,6 +171,8 @@ class AIProcessingPipeline {
         previousFeedback:        previous?.feedback         ?? '',
         previousTaskName:        previous?.taskName         ?? '',
         previousTaskDescription: previous?.taskDescription  ?? '',
+        domainContext,
+        ...(coachingNote ? { coachingNote } : {}),
       },
       rawEvaluation: null,
       evaluationFailed: false,
@@ -185,6 +205,10 @@ class AIProcessingPipeline {
           feedback: r.feedback,
           reflectedPrevFeedback: 'na',
           rawEvaluation: null,
+          textHash: hash,
+          repetitionFlag: 'NONE',
+          failureReason: null,
+          latencyMs: Date.now() - startedAt,
           context,
         };
       }
@@ -197,16 +221,48 @@ class AIProcessingPipeline {
       const hasPrev = Boolean(
         context.previousContext.previousFeedback || context.previousContext.previousUpdate
       );
+
+      // F5 exact-repeat rule (DETERMINISTIC_SCORING_ENABLED only): the same normalised
+      // text as a previous ok update of this user+task. REPEAT_CAP_MODE=off (default)
+      // only records it; 'cap' marks the repetition flag REPEAT and caps the score.
+      let score = context.finalScore?.value ?? 0;
+      let qualityLabel = context.finalScore?.qualityLabel
+        ?? context.eqScore?.qualityLabel
+        ?? 'Mechanical';
+      let repetitionFlag = context.repetitionResult?.flag ?? 'NONE';
+      const exactRepeat = Boolean(
+        !context.evaluationFailed && deterministicScoringEnabled()
+        && priorTextHashes && priorTextHashes.has(hash)
+      );
+      context.exactRepeat = exactRepeat;
+      if (exactRepeat) {
+        this.#logger.info('Exact repeat of a previous update detected', {
+          user: habitUpdate.toUserKey(), mode: repeatCapMode(),
+        });
+        if (repeatCapMode() === 'cap') {
+          repetitionFlag = 'REPEAT';
+          context.repeatFlagOverride = 'REPEAT';
+          const cap = repeatCapMaxScore();
+          if (score > cap) {
+            score = cap;
+            if (qualityLabel === 'High-Quality Execution') qualityLabel = 'Basic Execution';
+          }
+        }
+      }
+
       return {
         shortCircuit: false,
         evaluationFailed: context.evaluationFailed,
         uvs:   context.uvScore?.value ?? 0,
         eqs:   context.eqScore?.value ?? 0,
-        score: context.finalScore?.value ?? 0,
+        score,
         validityLabel: context.uvScore?.validityLabel ?? 'SUSPECT',
-        qualityLabel:  context.finalScore?.qualityLabel
-          ?? context.eqScore?.qualityLabel
-          ?? 'Mechanical',
+        qualityLabel,
+        textHash: hash,
+        repetitionFlag,
+        exactRepeat,
+        failureReason: context.evaluationFailed ? classifyFailure(context.evaluationError) : null,
+        latencyMs: Date.now() - startedAt,
         feedback: context.feedback ?? '',
         reflectedPrevFeedback: hasPrev
           ? (context.rawEvaluation?.reflectedPreviousFeedback ?? 'na')
@@ -228,6 +284,10 @@ class AIProcessingPipeline {
         feedback: FeedbackFallback.EVAL_FAILED,
         reflectedPrevFeedback: 'na',
         rawEvaluation: null,
+        textHash: hash,
+        repetitionFlag: 'NONE',
+        failureReason: 'pipeline_error',
+        latencyMs: Date.now() - startedAt,
         context,
       };
     }
@@ -238,48 +298,85 @@ class AIProcessingPipeline {
    *
    * Reuses the SAME context produced by processInteractiveFeedback (framework
    * scores + feedback + prior advice), runs the recommendation stages, records
-   * the loop into user memory, and returns { recommendation, failed }.
+   * the loop into user memory, and returns:
+   *   { recommendation, failed, failureReason, attempts, latencyMs, recFocus }
+   *
+   * REDESIGN: `failed` is true for EVERY case that has no real recommendation
+   * (empty update, failed evaluation, provider error, invalid/empty/fallback
+   * output). In those cases `recommendation` is '' — a fallback string is never
+   * returned as a result.
    *
    * NEVER THROWS.
    *
    * @param {HabitUpdate} habitUpdate
    * @param {object}      gen1Result - return value of processInteractiveFeedback
-   * @returns {Promise<{ recommendation: string, failed: boolean }>}
+   * @param {object}      [extra]    - { coachingInput } history + stored state for Gen 2
+   * @returns {Promise<{ recommendation: string, failed: boolean, failureReason: string|null,
+   *                     attempts: number, latencyMs: number, recFocus: string|null }>}
    */
-  async processInteractiveRecommendation(habitUpdate, gen1Result) {
-    const { RecommendationFallback } = require('../domain/constants/Labels');
+  async processInteractiveRecommendation(habitUpdate, gen1Result, extra = {}) {
+    const failedResult = (failureReason, context = null) => ({
+      recommendation: '',
+      failed: true,
+      failureReason,
+      attempts: context?.recAttempts ?? 0,
+      latencyMs: context?.recLatencyMs ?? 0,
+      recFocus: context?.recFocus ?? null,
+    });
 
     try {
       const context = gen1Result.context;
 
       if (gen1Result.shortCircuit) {
-        return { recommendation: RecommendationFallback.NO_UPDATE, failed: false };
+        return failedResult('no_update');
       }
       if (gen1Result.evaluationFailed) {
-        return { recommendation: RecommendationFallback.EVAL_FAILED, failed: true };
+        return failedResult('evaluation_failed');
       }
+
+      if (extra.coachingInput !== undefined) context.coachingInput = extra.coachingInput;
 
       await this.#recommendationGenerationStage.process(habitUpdate, context);
       await this.#recommendationStage.process(habitUpdate, context);
 
-      const recommendation = context.recommendation ?? RecommendationFallback.EVAL_FAILED;
-      const failed = Boolean(context.recommendationFailed);
+      if (context.recommendationFailed) {
+        return failedResult(classifyFailure(context.recommendationError), context);
+      }
+
+      // 'none' is a real outcome: there is nothing worth saying about this update.
+      if (context.noCard) {
+        return {
+          recommendation: '', noCard: true, failed: false, failureReason: null,
+          attempts: context.recAttempts ?? 1, latencyMs: context.recLatencyMs ?? 0,
+          recFocus: context.recFocus ?? null, coaching: context.coachingResult,
+        };
+      }
+
+      const recommendation = context.recommendation ?? '';
+      if (!recommendation || Object.values(RecommendationFallback).includes(recommendation)) {
+        return failedResult('invalid_output', context);
+      }
 
       // Persist the loop's memory exactly like the batch path
       if (this.#memoryStore) {
-        const isFallback = Object.values(RecommendationFallback).includes(recommendation);
-        this.#memoryStore.record(habitUpdate, {
-          recommendation: isFallback ? '' : recommendation,
-        });
+        this.#memoryStore.record(habitUpdate, { recommendation });
         await this.#memoryStore.flush();
       }
 
-      return { recommendation, failed };
+      return {
+        recommendation,
+        failed: false,
+        failureReason: null,
+        attempts: context.recAttempts ?? 1,
+        latencyMs: context.recLatencyMs ?? 0,
+        recFocus: context.recFocus ?? null,
+        coaching: context.coachingResult ?? null,
+      };
     } catch (error) {
       this.#logger.error('processInteractiveRecommendation failed unexpectedly', error, {
         user: habitUpdate.toUserKey(),
       });
-      return { recommendation: RecommendationFallback.MODEL_ERROR, failed: true };
+      return failedResult('job_crashed');
     }
   }
 

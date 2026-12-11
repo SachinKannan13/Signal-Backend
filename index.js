@@ -20,6 +20,7 @@ const cors = require('cors');
 
 const { createSignalBackend } = require('./factory/SignalBackendFactory');
 const { createSignalRouter, requireApiKey } = require('./routes/signal');
+const { createRecommendationRouter } = require('./routes/recommendation');
 const { createHealthRouter } = require('./routes/health');
 const { createRateLimiter } = require('./middleware/rateLimiter');
 const { SignalProcessor } = require('./services/SignalProcessor');
@@ -64,7 +65,7 @@ function createApp() {
 
   const {
     pipeline, aiProvider, recommendationProvider, mysqlPool,
-    userTaskLookupRepository, feedbackRepository,
+    userTaskLookupRepository, feedbackRepository, aiContextRepository,
     config, logger,
   } = createSignalBackend();
 
@@ -78,6 +79,7 @@ function createApp() {
     pipeline,
     userTaskLookupRepository,
     feedbackRepository,
+    aiContextRepository,
     logger,
     callbackUrl,
     callbackApiKey,
@@ -138,6 +140,15 @@ function createApp() {
     signalRateLimiter,
     requireApiKey(logger),
     createSignalRouter({ signalProcessor, logger })
+  );
+
+  // P4 — re-run Gen 2 for an update whose recommendation is missing/failed. Same auth + quota
+  // as /api/signal (ASPIRE_TO_SIGNAL_KEY, constant-time compare).
+  app.use(
+    '/api/recommendation',
+    signalRateLimiter,
+    requireApiKey(logger),
+    createRecommendationRouter({ signalProcessor, logger })
   );
 
   app.use((error, req, res, next) => { // eslint-disable-line no-unused-vars

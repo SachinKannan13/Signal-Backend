@@ -3,6 +3,7 @@
 'use strict';
 
 const { IRecommendationGenerator } = require('../interfaces/IRecommendationGenerator');
+const { RecommendationEngine } = require('../services/RecommendationEngine');
 
 /**
  * MockRecommendationProvider — Test double for OpenRouterRecommendationProvider.
@@ -54,11 +55,24 @@ class MockRecommendationProvider extends IRecommendationGenerator {
       );
     }
 
-    if (this.#queue.length > 0) {
-      return { ...this.#queue.shift() };
-    }
+    const response = this.#queue.length > 0 ? this.#queue.shift() : this.#defaultResponse;
+    return {
+      tokenUsage: response.tokenUsage,
+      assessment: response.assessment ?? MockRecommendationProvider.#asAssessment(response.recommendation, habitUpdate, evalContext),
+    };
+  }
 
-    return { ...this.#defaultResponse };
+  /**
+   * Shorthand for tests: `{ recommendation: 'text' }` means "one requirement is not met and this is
+   * the advice". Unusable text stands for unusable model output (null).
+   */
+  static #asAssessment(text, habitUpdate, evalContext) {
+    if (!RecommendationEngine.isValidText(text)) return null;
+    const known = evalContext?.coaching?.requirements ?? [];
+    const requirements = known.length
+      ? known.map((r) => ({ id: r.id, status: 'not_met', kind: r.kind }))
+      : [{ id: 'r1', quote: habitUpdate.toPromptPayload().taskName, kind: 'action', status: 'not_met' }];
+    return { requirements, drafts: { required: { requirementId: requirements[0].id, text } } };
   }
 
   async isHealthy() {
@@ -84,6 +98,7 @@ class MockRecommendationProvider extends IRecommendationGenerator {
   #buildResponse(raw) {
     return {
       recommendation: String(raw.recommendation || '').trim(),
+      assessment:     raw.assessment ?? null,
       tokenUsage:     Number(raw.tokenUsage) || 0,
     };
   }

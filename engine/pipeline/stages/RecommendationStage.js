@@ -54,9 +54,16 @@ class RecommendationStage extends BaseStage {
       return context;
     }
 
+    // Nothing worth saying about this update: a valid outcome, not a failure.
+    if (context.noCard) {
+      context.recommendation = '';
+      return context;
+    }
+
     const raw = context.rawRecommendation?.recommendation;
 
     if (this.#recommendationEngine.validateRecommendation(raw)) {
+      context.recommendationFailed = false;
       context.recommendation = this.#recommendationEngine.compact(raw);
 
       this.logger.debug(
@@ -78,6 +85,12 @@ class RecommendationStage extends BaseStage {
         }
       );
 
+      // REDESIGN: an invalid recommendation is a FAILED result, not a ready one.
+      // The fallback string is kept on context.recommendation only so the batch
+      // path (EvaluationResult) renders as before; the interactive path reads
+      // recommendationFailed and sends status 'failed' with no text.
+      context.recommendationFailed = true;
+      context.recommendationError  = context.recommendationError ?? 'invalid_output';
       context.recommendation = RecommendationFallback.EVAL_FAILED;
     }
 

@@ -21,7 +21,8 @@
  *      feedback,                                               // the note already generated for this update
  *      priorRecommendation,                                    // last advice given to this user+task (may be '')
  *    }
- *  - Return: { recommendation: string (≤30 words), tokenUsage: number }
+ *  - Return: { assessment: object, tokenUsage: number } — the model's JUDGEMENT of the update plus
+ *    draft wording; engine/services/coaching.js turns it into the card (or no card)
  *  - Throw AIProviderError on any provider failure
  *  - Never return null — throw instead
  *
@@ -34,7 +35,7 @@ class IRecommendationGenerator {
   /**
    * @param {HabitUpdate} habitUpdate
    * @param {object}      evalContext
-   * @returns {Promise<{ recommendation: string, tokenUsage: number }>}
+   * @returns {Promise<{ assessment: object, tokenUsage: number }>}
    * @throws {AIProviderError} on provider failure
    */
   async generateRecommendation(habitUpdate, evalContext) {

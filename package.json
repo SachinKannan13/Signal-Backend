@@ -8,6 +8,8 @@
     "start": "node index.js",
     "dev": "node ./node_modules/nodemon/bin/nodemon.js index.js",
     "verify": "node scripts/verify-signal.js",
+    "test": "node scripts/verify-signal.js && node scripts/test-feedback-redesign.js && node scripts/test-coaching.js",
+    "test:redesign": "node scripts/test-feedback-redesign.js",
     "mock:callback": "node scripts/mock-callback-server.js",
     "test:live": "node scripts/test-live-signal.js"
   },

@@ -35,6 +35,7 @@ const { AIProviderError } = require('../../errors');
  * @param {Array}    opts.messages      - Chat messages array
  * @param {number}   [opts.maxTokens]        - max_tokens (default 700)
  * @param {number}   [opts.temperature]      - temperature (default 0.1)
+ * @param {number}   [opts.seed]             - optional sampling seed (best-effort determinism)
  * @param {boolean}  [opts.disableReasoning] - send reasoning:{enabled:false} (default true)
  * @param {object}   [opts.provider]         - OpenRouter-only provider-routing
  *   preferences (https://openrouter.ai/docs/guides/routing/provider-selection).
@@ -68,6 +69,7 @@ async function callOpenAICompatible({
   messages,
   maxTokens        = 700,
   temperature      = 0.1,
+  seed             = null,
   disableReasoning = true,
   provider         = null,
   responseFormat   = null,
@@ -83,6 +85,10 @@ async function callOpenAICompatible({
       temperature,
       max_tokens: maxTokens,
     };
+    // `seed` is best-effort determinism (F5); only sent when explicitly given.
+    if (seed !== null && seed !== undefined) {
+      body.seed = seed;
+    }
     if (withReasoningParam) {
       body.reasoning = { enabled: false };
     }

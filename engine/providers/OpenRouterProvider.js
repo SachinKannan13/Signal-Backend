@@ -5,7 +5,10 @@
 const { IEvaluator }       = require('../interfaces/IEvaluator');
 const { AIProviderError }  = require('../errors');
 const { callOpenRouter, extractJson } = require('./shared/openRouterHttp');
-const { buildEvaluationUserPrompt, normalizeEvaluationResponse } = require('./shared/evaluationPrompt');
+const {
+  buildEvaluationUserPrompt, normalizeEvaluationResponse, composeSystemPrompt, buildDomainBlock,
+} = require('./shared/evaluationPrompt');
+const { deterministicScoringEnabled, scoringSeed } = require('../config/featureFlags');
 const { EVALUATION_RESPONSE_FORMAT } = require('./shared/evaluationSchema');
 
 /**
@@ -261,9 +264,15 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
   async evaluate(habitUpdate, {
     previousUpdate = '', previousFeedback = '',
     previousTaskName = '', previousTaskDescription = '',
+    domainContext = null, coachingNote = null,
   } = {}) {
     const userPrompt = buildEvaluationUserPrompt(habitUpdate, {
-      previousUpdate, previousFeedback, previousTaskName, previousTaskDescription,
+      previousUpdate, previousFeedback, previousTaskName, previousTaskDescription, domainContext, coachingNote,
+    });
+    const deterministic = deterministicScoringEnabled();
+    const systemPrompt = composeSystemPrompt(OpenRouterProvider.SYSTEM_PROMPT, {
+      domainBlock: buildDomainBlock(domainContext),
+      calibration: deterministic,
     });
 
     const { content, tokenUsage, requestMs, servedBy, cachedTokens, promptTokens } = await callOpenRouter({
@@ -272,11 +281,14 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
       appName:     this.#appName,
       model:       this.#model,
       messages: [
-        { role: 'system', content: OpenRouterProvider.SYSTEM_PROMPT },
+        { role: 'system', content: systemPrompt },
         { role: 'user',   content: userPrompt },
       ],
       maxTokens:        this.#maxTokens,
-      temperature:      0.1,
+      // F5: temperature 0 + fixed seed (where the upstream supports it) when
+      // DETERMINISTIC_SCORING_ENABLED; otherwise exactly the previous 0.1.
+      temperature:      deterministic ? 0 : 0.1,
+      ...(deterministic ? { seed: scoringSeed() } : {}),
       disableReasoning: this.#disableReasoning,
       provider:         this.#provider,
       responseFormat:   this.#useStructuredOutput ? EVALUATION_RESPONSE_FORMAT : null,
@@ -286,7 +298,7 @@ OUTPUT — respond with ONLY this JSON. No markdown, no prose.
 
     const parsed = extractJson(content);
     return normalizeEvaluationResponse(parsed, tokenUsage, {
-      requestMs, servedBy, cachedTokens, promptTokens,
+      requestMs, servedBy, cachedTokens, promptTokens, model: this.#model,
     });
   }
 

@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const express = require('express');
 const { ValidationError } = require('../engine/errors');
 const { NotFoundError } = require('../services/SignalProcessor');
+const { buildDetails } = require('../services/details');
 
 /**
  * Constant-time string comparison — a plain `!==` on a shared secret leaks
@@ -39,7 +40,8 @@ function requireApiKey(logger) {
     const expected = process.env.ASPIRE_TO_SIGNAL_KEY;
 
     if (typeof provided !== 'string' || !safeCompare(provided, expected)) {
-      logger.warn('Rejected /api/signal request — missing or invalid x-api-key', {
+      logger.warn('Rejected request — missing or invalid x-api-key', {
+        path: req.baseUrl || req.originalUrl,
         correlationId: req.correlationId,
       });
       return res.status(401).json({ error: 'Unauthorized' });
@@ -51,7 +53,9 @@ function requireApiKey(logger) {
 /**
  * createSignalRouter
  *
- * POST /api/signal  { userId, taskId, textUpdate, programId? }
+ * POST /api/signal  { userId, taskId, textUpdate, programId?, taskUploadId? }
+ *   (programId / taskUploadId are optional; an old caller without them works unchanged.
+ *    taskUploadId is echoed back in the response and in the Gen 2 callback.)
  *   1. Resolves user/task/updateCount (concurrent lookups).
  *   2. Runs Generation 1 (feedback) synchronously and responds ~2-3s later.
  *   3. Kicks off Generation 2 (recommendation) in the background. On this
@@ -73,6 +77,12 @@ function createSignalRouter({ signalProcessor, logger }) {
 
   router.post('/', async (req, res) => {
     const { userId, taskId, textUpdate, programId } = req.body ?? {};
+    // Optional (aspire contract, services/aiFeedback/ARCHITECTURE.md). Echoed back as-is; anything that is not a
+    // number/string identifier is ignored rather than rejected.
+    const rawUploadId = req.body?.taskUploadId;
+    const taskUploadId = (typeof rawUploadId === 'number' && Number.isFinite(rawUploadId))
+      || (typeof rawUploadId === 'string' && rawUploadId.trim() !== '')
+      ? rawUploadId : null;
     const { correlationId } = req;
 
     if (userId === undefined || userId === null
@@ -84,7 +94,7 @@ function createSignalRouter({ signalProcessor, logger }) {
 
     let outcome;
     try {
-      outcome = await signalProcessor.processSignal({ userId, taskId, textUpdate, programId });
+      outcome = await signalProcessor.processSignal({ userId, taskId, textUpdate, programId, taskUploadId });
     } catch (error) {
       if (error instanceof NotFoundError) {
         return res.status(404).json({ error: error.message });
@@ -140,6 +150,10 @@ function createSignalRouter({ signalProcessor, logger }) {
       },
       reflectedPrevFeedback: gen1.reflectedPrevFeedback,
       recommendationStatus: 'pending',
+      // NEW optional fields (aspire contract, services/aiFeedback/ARCHITECTURE.md) — old consumers ignore them.
+      evaluationFailed: Boolean(gen1.evaluationFailed),
+      taskUploadId,
+      details: buildDetails(gen1),
     });
 
     // GEN 2 — starts only after the response above has been sent. No
@@ -160,4 +174,4 @@ function createSignalRouter({ signalProcessor, logger }) {
   return router;
 }
 
-module.exports = { createSignalRouter, requireApiKey };
+module.exports = { createSignalRouter, requireApiKey, safeCompare };

@@ -18,6 +18,7 @@
 'use strict';
 
 const express = require('express');
+const { waitUntil } = require('@vercel/functions');
 const { NotFoundError } = require('../services/SignalProcessor');
 
 function parseUploadId(value) {
@@ -68,6 +69,9 @@ function createRecommendationRouter({ signalProcessor, logger }) {
         inFlightJobs?.delete(job);
       });
     inFlightJobs?.add(job);
+    // On Vercel the function can be frozen once the response is sent; waitUntil keeps it
+    // alive until the job ends. Elsewhere it does nothing.
+    waitUntil(job);
   });
 
   return router;

@@ -6,6 +6,7 @@
 
 const crypto = require('crypto');
 const express = require('express');
+const { waitUntil } = require('@vercel/functions');
 const { ValidationError } = require('../engine/errors');
 const { NotFoundError } = require('../services/SignalProcessor');
 const { buildDetails } = require('../services/details');
@@ -156,9 +157,8 @@ function createSignalRouter({ signalProcessor, logger }) {
       details: buildDetails(gen1),
     });
 
-    // GEN 2 — starts only after the response above has been sent. No
-    // keep-alive wrapper needed here: this process stays up on its own (see
-    // the doc comment above). Never throws (see
+    // GEN 2 — starts only after the response above has been sent. A long-running
+    // server stays up on its own; Vercel is covered by waitUntil below. Never throws (see
     // SignalProcessor#runBackgroundRecommendation). Tracked in
     // app.locals.inFlightJobs so a SIGTERM shutdown (index.js) can drain it
     // instead of dropping it mid-flight.
@@ -169,6 +169,9 @@ function createSignalRouter({ signalProcessor, logger }) {
       })
       .finally(() => inFlightJobs?.delete(job));
     inFlightJobs?.add(job);
+    // On Vercel the function can be frozen once the response is sent; waitUntil keeps it
+    // alive until the job ends. Elsewhere it does nothing.
+    waitUntil(job);
   });
 
   return router;
